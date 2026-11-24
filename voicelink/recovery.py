@@ -123,10 +123,16 @@ class PlayerRecovery:
                         or guild.get_channel_or_thread(data.get("text_channel_id")) or channel)
                 dj = (guild.get_member(data.get("dj"))
                       or next((member for member in channel.members if not member.bot), guild.me))
+                queue = data.get("queue", {})
+                index = queue.get("current_index")
+                entries = queue.get("tracks", [])
+                active = entries[index] if isinstance(index, int) and 0 <= index < len(entries) else queue.get("detached_current")
+                source = ((active or {}).get("info") or {}).get("sourceName")
+                preferred = data.get("node")
                 try:
-                    node = NodePool.get_node(identifier=data.get("node"))
+                    node = await NodePool.reserve_node(identifier=preferred, source=source)
                 except NoNodesAvailable:
-                    node = NodePool.get_node()
+                    node = await NodePool.reserve_node(source=source)
                 player = Player(self.bot, channel, TempCtx(dj, text), settings, node=node)
                 player._restoring_snapshot = True
                 self.store.attach(player, claim)

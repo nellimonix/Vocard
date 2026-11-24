@@ -28,6 +28,7 @@ import os
 import re
 import aiohttp
 from . import metrics
+from .balancing import NodeBalancer
 import logging
 
 from discord import Client, Member
@@ -108,6 +109,12 @@ class Node:
         self._logger: Optional[logging.Logger] = logger
         self._stats: Optional[NodeStats] = None
         self.stats_received_at = None
+        self.load_cpu = 0.0
+        self.load_deficit = 0.0
+        self.load_latency = 0.0
+        self._stats_task = None
+        self._failover_task = None
+        self.retired_players = {}
 
         self._websocket_uri: str = f"{'wss' if self._secure else 'ws'}://{self._host}:{self._port}/" + NODE_VERSION + "/websocket"
         self._rest_uri: str = f"{'https' if self._secure else 'http'}://{self._host}:{self._port}"
@@ -154,6 +161,45 @@ class Node:
     def stats(self) -> NodeStats:
         """Property which returns the node stats."""
         return self._stats
+
+    def supports(self, source):
+        return bool(self._info and source.casefold() in self._info.sources)
+
+    def publish_stats(self, payload):
+        previous = self._stats
+        self._stats = NodeStats(payload)
+        fresh = previous is None or self._stats.uptime < previous.uptime
+        self.load_cpu = self._stats.cpu_process_load if fresh else .7 * self.load_cpu + .3 * self._stats.cpu_process_load
+        if self._stats.frame_deficit is not None:
+            self.load_deficit = self._stats.frame_deficit if fresh else .7 * self.load_deficit + .3 * self._stats.frame_deficit
+        elif fresh:
+            self.load_deficit = 0.0
+        self.stats_received_at = asyncio.get_running_loop().time()
+        values = {
+            "playing": self._stats.players_active, "players": self._stats.players_total,
+            "cpu": self.load_cpu, "memory": self._stats.used / max(1, self._stats.reservable or self._stats.allocated),
+            "frame_deficit": self.load_deficit, "rest_seconds": self.load_latency,
+        }
+        for resource, value in values.items():
+            metrics.node_load.labels(self._identifier, resource).set(value)
+
+    async def refresh_stats(self):
+        if not self._available:
+            return
+        started = asyncio.get_running_loop().time()
+        try:
+            async with asyncio.timeout(3):
+                data = await self.send(RequestMethod.GET, "stats")
+            latency = asyncio.get_running_loop().time() - started
+            self.load_latency = .7 * self.load_latency + .3 * latency if self.load_latency else latency
+            self.publish_stats(data)
+        except (aiohttp.ClientError, TimeoutError, NodeException, NodeNotAvailable, KeyError, TypeError):
+            return
+
+    async def poll_stats(self):
+        while True:
+            await asyncio.sleep(15)
+            await self.refresh_stats()
 
     @property
     def players(self) -> Dict[int, Player]:
@@ -212,16 +258,18 @@ class Node:
             try:
                 msg = await self._websocket.receive()
 
-                if msg.type == aiohttp.WSMsgType.CLOSED:
+                if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
                     self._available = False
                     self._logger.warning(f"WebSocket closed for node [{self._identifier}]")
                     break
 
                 elif msg.type == aiohttp.WSMsgType.ERROR:
+                    self._available = False
                     self._logger.error(f"WebSocket error for node [{self._identifier}]")
                     break
 
-                self._bot.loop.create_task(self._handle_payload(msg.json()))
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    self._bot.loop.create_task(self._handle_payload(msg.json()))
 
             except aiohttp.ClientConnectionError as e:
                 self._logger.error(f"Connection error: {e}")
@@ -233,6 +281,8 @@ class Node:
                 self._available = False
                 break
 
+        if self.players and self._pool._balancer and (not self._failover_task or self._failover_task.done()):
+            self._failover_task = self._bot.loop.create_task(self._pool.fail_over(self))
         while not self._available:
             retry = backoff.delay()
             self._logger.info(f"Trying to reconnect node [{self._identifier}] in {round(retry)}s")
@@ -248,8 +298,7 @@ class Node:
             return
 
         if op == "stats":
-            self._stats = NodeStats(data)
-            self.stats_received_at = asyncio.get_running_loop().time()
+            self.publish_stats(data)
             return
 
         if "guildId" in data:
@@ -316,7 +365,8 @@ class Node:
                 )
                 ready = await self._websocket.receive_json()
                 if ready.get("op") != "ready" or not ready.get("sessionId"):
-                    raise NodeConnectionFailure("Lavalink did not send its ready payload")
+                    self._logger.warning("lavalink_ready_missing node=%s", self._identifier)
+                    raise NodeConnectionFailure(f"The connection to node '{self._identifier}' failed.")
                 self._session_id = ready["sessionId"]
                 self.resumed = bool(ready.get("resumed"))
                 self._available = True
@@ -326,6 +376,11 @@ class Node:
                                     data={"resuming": True, "timeout": 120})
                     await store.remember_node_session(self._identifier, self._session_id)
             self._task = self._bot.loop.create_task(self._listen())
+            if self._pool._balancer:
+                await self.clear_retired_players()
+                await self.refresh_stats()
+                if not self._stats_task or self._stats_task.done():
+                    self._stats_task = self._bot.loop.create_task(self.poll_stats())
 
             self._logger.info(f"Node [{self._identifier}] is connected!")
 
@@ -352,6 +407,18 @@ class Node:
 
         return self
 
+    async def clear_retired_players(self):
+        for guild_id, session_id in tuple(self.retired_players.items()):
+            if session_id != self._session_id or guild_id in self.players:
+                self.retired_players.pop(guild_id, None)
+                continue
+            try:
+                async with asyncio.timeout(3):
+                    await self.send(RequestMethod.DELETE, f"sessions/{session_id}/players/{guild_id}")
+            except (aiohttp.ClientError, NodeException, TimeoutError):
+                continue
+            self.retired_players.pop(guild_id, None)
+
     async def disconnect(self, remove_from_pool: bool = False) -> None:
         """Disconnects a connected Lavalink node and removes it from the node pool.
            This also destroys any players connected to the node.
@@ -364,10 +431,17 @@ class Node:
             del self._pool._nodes[self._identifier]
         self._available = False
         self._task.cancel()
+        if self._stats_task:
+            self._stats_task.cancel()
+        if self._failover_task:
+            self._failover_task.cancel()
 
         self._logger.info(f"Node [{self._identifier}] is disconnected!")
 
     async def reconnect(self) -> None:
+        if self._pool._balancer:
+            await self._pool.fail_over(self, reconnect=True)
+            return
         await asyncio.sleep(10)
         for player in self.players.copy().values():
             await asyncio.sleep(3)
@@ -485,6 +559,8 @@ class NodePool:
     """
 
     _nodes: Dict[str, Node] = {}
+    _balancer: Optional[NodeBalancer] = None
+    _migration_slots = None
 
     def __repr__(self):
         return f"<Voicelink.NodePool node_count={self.node_count}>"
@@ -527,23 +603,53 @@ class NodePool:
             return min(tested_nodes, key=tested_nodes.get)
 
     @classmethod
-    def get_node(cls, *, identifier: str = None) -> Node:
+    def get_node(cls, *, identifier: str = None, source: str = None) -> Node:
         """Fetches a node from the node pool using it's identifier.
            If no identifier is provided, it will choose a node at random.
         """
 
-        available_nodes = { node
-            for _, node in cls._nodes.items() if node.is_connected
-        }
+        nodes = [node for node in cls._nodes.values() if not identifier or node._identifier == identifier]
+        if cls._balancer:
+            return cls._balancer.choose(nodes, source=source)
 
-        if identifier:
-            available_nodes = { node for node in available_nodes if node._identifier == identifier }
+        available_nodes = [node for node in nodes if node.is_connected]
 
         if not available_nodes:
             raise NoNodesAvailable("There are no nodes available.")
 
-        nodes = {node: len(node.players.keys()) for node in available_nodes}
-        return min(nodes, key=nodes.get)
+        return min(available_nodes, key=lambda node: (len(node.players), node._identifier))
+
+    @classmethod
+    async def reserve_node(cls, *, identifier=None, source=None, exclude=None):
+        nodes = [node for node in cls._nodes.values() if not identifier or node._identifier == identifier]
+        if cls._balancer:
+            return await cls._balancer.reserve(nodes, source=source, exclude=exclude)
+        return cls.get_node(identifier=identifier, source=source)
+
+    @classmethod
+    async def fail_over(cls, node, *, reconnect=False):
+        if cls._migration_slots is None:
+            cls._migration_slots = asyncio.Semaphore(4)
+        players = tuple(node.players.values())
+        for offset in range(0, len(players), 8):
+            await asyncio.gather(*(cls.recover_player(player, node, reconnect) for player in players[offset:offset + 8]))
+
+    @classmethod
+    async def recover_player(cls, player, node, reconnect):
+        for delay in (0, 3, 9, 24):
+            await asyncio.sleep(delay)
+            if player.node is not node or not player.accepts_tracks or (node._available and not reconnect):
+                return
+            try:
+                async with cls._migration_slots:
+                    await player.change_node(exclude=None if reconnect else node, target=node if reconnect else None)
+                metrics.node_operations.labels("failover", "ok").inc()
+                return
+            except (NoNodesAvailable, NodeNotAvailable, NodeException, aiohttp.ClientError, TimeoutError) as error:
+                reason = "voice" if isinstance(error, TimeoutError) and player._voice_ready.is_set() else "node"
+                metrics.node_operations.labels("failover", reason).inc()
+                node._logger.warning("node_failover_failed node=%s reason=%s error=%s",
+                                     node._identifier, reason, type(error).__name__)
 
     @classmethod
     async def create_node(
@@ -575,6 +681,12 @@ class NodePool:
             session=session, resume_key=resume_key, logger=logger
         )
 
-        await node.connect()
+        try:
+            await node.connect()
+        except (Exception, asyncio.CancelledError):
+            bot.remove_listener(node._update_handler, "on_socket_response")
+            if session is None:
+                await node._session.close()
+            raise
         cls._nodes[node._identifier] = node
         return node

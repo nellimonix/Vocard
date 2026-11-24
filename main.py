@@ -43,6 +43,7 @@ from voicelink.recovery import PlayerRecovery
 from voicelink import NodePool, metrics
 from voicelink.progress import ProgressScheduler
 from voicelink.shards import GatewayCoordinator, ShardPlan, startup_timeout
+from voicelink.balancing import NodeBalancer
 
 class Translator(discord.app_commands.Translator):
     MISSING_TRANSLATOR: dict[str, list[str]] = {}
@@ -176,6 +177,9 @@ class Vocard(commands.AutoShardedBot):
         else:
             collection = None
         self.progress_scheduler = ProgressScheduler(collection)
+        if os.getenv("VOCARD_NODE_BALANCING") == "1":
+            assignments = MongoDBHandler._db[f"LavalinkAssignments_{self.user.id}"] if shard_plan else None
+            NodePool._balancer = NodeBalancer(assignments)
         if os.getenv("VOCARD_SNAPSHOTS") == "1":
             self.snapshots = SnapshotStore(MongoDBHandler._db[f"PlayerSnapshots_{self.user.id}"], self)
             await self.snapshots.start()
@@ -241,7 +245,13 @@ class Vocard(commands.AutoShardedBot):
         ready = expected & connected & self._ready_shards
         recovery = self.player_recovery
         recovered = not recovery or expected.issubset(recovery.completed_shards)
-        lavalink = any(node.is_connected and node._available and node._session_id for node in NodePool._nodes.values())
+        balancer = NodePool._balancer
+        lavalink = any(
+            node.is_connected and node._available and node._session_id
+            and (not balancer or node.stats_received_at is not None
+                 and time.monotonic() - node.stats_received_at <= balancer.max_age)
+            for node in NodePool._nodes.values()
+        )
         owner = not self.gateway_coordinator or self.gateway_coordinator.owns_group
         timeout = self.gateway_coordinator.startup_timeout if self.gateway_coordinator else startup_timeout(
             len(expected), float(os.getenv("VOCARD_MEASURED_STARTUP_SECONDS", "30")),

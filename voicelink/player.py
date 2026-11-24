@@ -72,7 +72,7 @@ from .views import InteractiveController
 from .views.compact_controller import CompactController, CompactIdle, CompactQueueEnd
 from .utils import format_ms, dispatch_message
 from .voice_status import VoiceStatusUpdater
-from .snapshots import SnapshotStore
+from .snapshots import SnapshotStore, resume_position
 from . import metrics
 
 if TYPE_CHECKING:
@@ -122,7 +122,8 @@ async def connect_channel(ctx: Union[commands.Context, Interaction], channel: Vo
 
 async def _connect_player(bot, channel, ctx, *, store=None, claim=None):
     settings = dict(await MongoDBHandler.get_settings(channel.guild.id))
-    player = Player(bot, channel, ctx, settings)
+    options = {"node": await NodePool.reserve_node()} if NodePool._balancer else {}
+    player = Player(bot, channel, ctx, settings, **options)
     if store:
         store.attach(player, claim)
     try:
@@ -220,6 +221,8 @@ class Player(VoiceProtocol):
         self._disconnect_task: Optional[asyncio.Task[None]] = None
         self._request_lock = asyncio.Lock()
         self._advance_lock = asyncio.Lock()
+        self._migration_lock = asyncio.Lock()
+        self._migrating_task = None
         self._updating: bool = False
 
         self.pause_votes = set()
@@ -411,7 +414,9 @@ class Player(VoiceProtocol):
             if self._closing and method == RequestMethod.PATCH:
                 return {}
             if (store := getattr(self, "_snapshot_store", None)) and not store.owns(self):
-                raise NodeNotAvailable(f"Player lease expired for guild {self.guild.id}")
+                raise NodeNotAvailable(self.get_msg("player.errors.nodeReconnect"))
+            if (migration := getattr(self, "_migrating_task", None)) and migration is not asyncio.current_task() and "voice" not in data:
+                raise NodeNotAvailable(self.get_msg("player.errors.nodeReconnect"))
             uri = f"sessions/{self._node._session_id}/players/{self._guild.id}" + (f"?{query}" if query else "")
             async with asyncio.timeout(10):
                 return await self._node.send(method, query=uri, data=data)
@@ -567,6 +572,8 @@ class Player(VoiceProtocol):
             try:
                 async with asyncio.timeout(25):
                     await self._voice_ready.wait()
+                    if audio_ready := getattr(self, "_audio_ready", None):
+                        await audio_ready.wait()
             except TimeoutError:
                 self._logger.warning("Playback is waiting for a Lavalink voice connection")
                 await self.invoke_controller()
@@ -669,6 +676,7 @@ class Player(VoiceProtocol):
     def progress_is_current(self, message, view, generation):
         return (
             not self._closing and not self._updating and not self.is_paused
+            and (not self._snapshot_store or self._snapshot_store.owns(self))
             and self._controller_view is view and not view.is_finished()
             and self.controller is message and self.current is view.track
             and generation == self._progress_generation and generation != self._progress_blocked_generation
@@ -699,6 +707,8 @@ class Player(VoiceProtocol):
     async def invoke_controller(self, *, keep_message=False):
         """Sends or updates the music controller message in the designated channel."""
         if getattr(self, "_closing", False) or not self.settings.get('controller', True) or self._updating or not self.channel:
+            return
+        if (store := getattr(self, "_snapshot_store", None)) and not store.owns(self):
             return
 
         target = (self.context.channel.id, self.settings.get("music_request_channel", {}).get("text_channel_id"))
@@ -1291,27 +1301,61 @@ class Player(VoiceProtocol):
 
         self._logger.debug(f"Player in {self.guild.name}({self.guild.id}) has been removed all filters.")
 
-    async def change_node(self, identifier: str = None) -> None:
-        """Changes the audio processing node for the guild.."""
-        if self._closing:
-            return
-        try:
-            node = NodePool.get_node(identifier=identifier)
-        except:
-            return await self.teardown()
-
-        self._node._players.pop(self.guild.id)
-        self._node = node
-        self._node._players[self.guild.id] = self
-
-        await self._dispatch_voice_update(self._voice_state)
-
-        if self.current:
-            await self.play(self.current, start=self.position)
-            self._last_update = time.time() * 1000
-
-            if self.is_paused:
-                await self.set_pause(True)
+    async def change_node(self, identifier: str = None, *, exclude=None, target=None) -> None:
+        async with self._migration_lock, self._advance_lock:
+            if not self.accepts_tracks:
+                return
+            if exclude is not None and self.node is not exclude:
+                return
+            original = self.node
+            current = self.current
+            paused = self._paused
+            position = resume_position(current, self.position or self._last_position) if current else 0
+            node = target or await NodePool.reserve_node(
+                identifier=identifier, source=current.source if current else None, exclude=exclude or original,
+            )
+            self.invalidate_progress()
+            self._migrating_task = asyncio.current_task()
+            guild_id = self.guild.id
+            try:
+                if node is not original:
+                    if original._available:
+                        await self._remove_node_player()
+                    else:
+                        original._players.pop(guild_id, None)
+                        original.retired_players[guild_id] = original._session_id
+                self._node = node
+                node._players[guild_id] = self
+                self._voice_dispatched = None
+                self._voice_ready.clear()
+                self._audio_ready.clear()
+                self._is_connected = False
+                await self._dispatch_voice_update(self._voice_state)
+                async with asyncio.timeout(12):
+                    await self._voice_ready.wait()
+                    await self._audio_ready.wait()
+                await self.send(RequestMethod.PATCH, data={
+                    "volume": self.volume, "paused": paused, "filters": self.filters.get_all_payloads(),
+                })
+                if current:
+                    await self.play(current, start=position, paused=paused)
+                self.save_snapshot()
+            except (Exception, asyncio.CancelledError):
+                if node is not original:
+                    if node._available:
+                        await self._remove_node_player()
+                    else:
+                        node._players.pop(guild_id, None)
+                        node.retired_players[guild_id] = node._session_id
+                    self._node = original
+                    if not self._closing:
+                        original._players[guild_id] = self
+                        original.retired_players.pop(guild_id, None)
+                self._last_position = position
+                raise
+            finally:
+                self._migrating_task = None
+        await self.invoke_controller(keep_message=True)
 
     async def get_recommendations(self, *, track: Optional[Track] = None) -> bool:
         """Fetches and adds recommended tracks based on the provided track or recent history."""
