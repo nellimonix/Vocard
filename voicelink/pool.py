@@ -116,13 +116,13 @@ class Node:
 
         self.resume_key: str = resume_key or str(os.urandom(8).hex())
         self._session_id: str = None
+        self.resumed = False
         self._available: bool = None
 
         self._headers: Dict[str, str] = {
             "Authorization": self._password,
             "User-Id": str(bot.user.id),
             "Client-Name": f"Voicelink/{__version__}",
-            'Resume-Key': self.resume_key
         }
 
         self._players: Dict[int, Player] = {}
@@ -245,9 +245,6 @@ class Node:
         if not op:
             return
 
-        if op == "ready":
-            self._session_id = data.get("sessionId")
-
         if op == "stats":
             self._stats = NodeStats(data)
             return
@@ -290,13 +287,28 @@ class Node:
                 self._logger.info(f"Node [{self._identifier}] already connected.")
                 return
 
-            self._websocket = await self._session.ws_connect(
-                self._websocket_uri, headers=self._headers, heartbeat=self._heartbeat
-            )
-
+            store = getattr(self._bot, "snapshots", None)
+            headers = self._headers.copy()
+            async with asyncio.timeout(15):
+                if store and not self._session_id:
+                    self._session_id = await store.node_session(self._identifier)
+                if self._session_id:
+                    headers["Session-Id"] = self._session_id
+                self._websocket = await self._session.ws_connect(
+                    self._websocket_uri, headers=headers, heartbeat=self._heartbeat
+                )
+                ready = await self._websocket.receive_json()
+                if ready.get("op") != "ready" or not ready.get("sessionId"):
+                    raise NodeConnectionFailure("Lavalink did not send its ready payload")
+                self._session_id = ready["sessionId"]
+                self.resumed = bool(ready.get("resumed"))
+                self._available = True
+                self._info = NodeInfo(await self.send(RequestMethod.GET, query="info"))
+                if store:
+                    await self.send(RequestMethod.PATCH, query=f"sessions/{self._session_id}",
+                                    data={"resuming": True, "timeout": 120})
+                    await store.remember_node_session(self._identifier, self._session_id)
             self._task = self._bot.loop.create_task(self._listen())
-            self._available = True
-            self._info = NodeInfo(await self.send(RequestMethod.GET, query="info"))
 
             self._logger.info(f"Node [{self._identifier}] is connected!")
 
@@ -312,8 +324,13 @@ class Node:
             raise NodeConnectionFailure(
                 f"The URI for node '{self._identifier}' is invalid."
             )
+        except (Exception, asyncio.CancelledError):
+            self._available = False
+            if self._websocket and not self._websocket.closed:
+                await self._websocket.close()
+            raise
 
-        if self.players:
+        if self.players and not self.resumed:
             await self.reconnect()
 
         return self

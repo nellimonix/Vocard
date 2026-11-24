@@ -373,6 +373,9 @@ class DebugView(discord.ui.View):
 
     @discord.ui.button(label="Stop-Bot", emoji="🔴")
     async def stop(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if getattr(self.bot, "snapshots", None):
+            await interaction.client.close()
+            return
         for name in self.bot.cogs.copy().keys():
             try:
                 await self.bot.unload_extension(name)

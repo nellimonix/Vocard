@@ -550,6 +550,7 @@ class Basic(commands.Cog):
             return await send_localized_message(ctx, "permissions.djNotInChannel", member, ephemeral=True)
 
         player.dj = member
+        player.save_snapshot()
         await send_localized_message(ctx, "permissions.djSwapped", member)
 
 

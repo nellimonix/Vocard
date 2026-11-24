@@ -22,6 +22,8 @@ SOFTWARE.
 """
 
 import discord
+import asyncio
+import signal
 import sys
 import os
 import aiohttp
@@ -33,6 +35,8 @@ from discord.ext import commands
 from logging.handlers import TimedRotatingFileHandler
 from voicelink import Config, LangHandler, MongoDBHandler, IPCClient, VoicelinkException
 from voicelink.utils import dispatch_message, is_expired_interaction_error
+from voicelink.snapshots import SnapshotStore
+from voicelink.recovery import PlayerRecovery
 
 class Translator(discord.app_commands.Translator):
     MISSING_TRANSLATOR: dict[str, list[str]] = {}
@@ -74,6 +78,9 @@ class Vocard(commands.AutoShardedBot):
         self.ipc_client: IPCClient
         self.compact_controller = True
         self.compact_app_emojis: dict[str, int] = {}
+        self.snapshots = None
+        self.player_recovery = None
+        self._vocard_close = None
 
     async def on_message(self, message: discord.Message, /) -> None:
         # Ignore messages from bots or DMs
@@ -123,6 +130,15 @@ class Vocard(commands.AutoShardedBot):
 
         # Connecting to MongoDB
         await MongoDBHandler.init(bot_config.mongodb_url, bot_config.mongodb_name)
+        if os.getenv("VOCARD_SNAPSHOTS") == "1":
+            self.snapshots = SnapshotStore(MongoDBHandler._db[f"PlayerSnapshots_{self.user.id}"], self)
+            await self.snapshots.start()
+            self.player_recovery = PlayerRecovery(self, self.snapshots)
+            records = func.open_json(Config.LAST_SESSION_FILE_DIR)
+            if records and await self.player_recovery.import_legacy(records):
+                os.replace(Config.LAST_SESSION_FILE_DIR, Config.LAST_SESSION_FILE_DIR.with_suffix(".imported.json"))
+            if not records:
+                self.player_recovery.legacy_imported.set()
 
         # Set translator
         await self.tree.set_translator(Translator())
@@ -164,6 +180,16 @@ class Vocard(commands.AutoShardedBot):
         func.logger.info("------------------")
 
         bot_config.client_id = self.user.id
+
+    async def close(self):
+        if self._vocard_close is None:
+            self._vocard_close = asyncio.create_task(self._close_vocard())
+        await asyncio.shield(self._vocard_close)
+
+    async def _close_vocard(self):
+        if self.snapshots:
+            await self.snapshots.drain()
+        await super().close()
 
     async def on_command_error(self, ctx: commands.Context, exception, /) -> None:
         if ctx.interaction and is_expired_interaction_error(exception):
@@ -265,5 +291,17 @@ bot = Vocard(
     intents=intents
 )
 
+async def run():
+    loop = asyncio.get_running_loop()
+    if os.name != "nt":
+        loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(bot.close()))
+    async with bot:
+        await bot.start(bot_config.token)
+
+
 if __name__ == "__main__":
-    bot.run(bot_config.token, root_logger=True)
+    discord.utils.setup_logging(root=True)
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        pass

@@ -72,6 +72,7 @@ from .views import InteractiveController
 from .views.compact_controller import CompactController, CompactIdle, CompactQueueEnd
 from .utils import format_ms, dispatch_message
 from .voice_status import VoiceStatusUpdater
+from .snapshots import SnapshotStore
 
 if TYPE_CHECKING:
     from .ipc import IPCClient
@@ -90,12 +91,25 @@ async def connect_channel(ctx: Union[commands.Context, Interaction], channel: Vo
     if limit and len(channel.members) >= limit and not (check.administrator or check.move_members):
         raise VoicelinkException(texts[1])
 
-    settings = await MongoDBHandler.get_settings(channel.guild.id)
-    player: Player = await channel.connect(
-        cls=Player(
-            ctx.bot if isinstance(ctx, commands.Context) else ctx.client,
-            channel, ctx, settings
-        ))
+    bot = ctx.bot if isinstance(ctx, commands.Context) else ctx.client
+    store = getattr(bot, "snapshots", None)
+    if isinstance(store, SnapshotStore):
+        async with store.guild_lock(channel.guild.id):
+            if player := channel.guild.voice_client:
+                if player.accepts_tracks:
+                    return player
+                await player.teardown()
+            claim = await store.acquire(channel.guild.id)
+            if not claim:
+                raise VoicelinkException(LangHandler._get_lang(channel.guild.id, "common.errors.unknown"))
+            try:
+                player = await _connect_player(bot, channel, ctx, store=store, claim=claim)
+            except (Exception, asyncio.CancelledError):
+                await store.release(claim)
+                raise
+            player.save_snapshot()
+    else:
+        player = await _connect_player(bot, channel, ctx)
 
     if player.volume != 100:
         await player.set_volume(player.volume)
@@ -105,8 +119,23 @@ async def connect_channel(ctx: Union[commands.Context, Interaction], channel: Vo
 
     return player
 
+async def _connect_player(bot, channel, ctx, *, store=None, claim=None):
+    settings = dict(await MongoDBHandler.get_settings(channel.guild.id))
+    player = Player(bot, channel, ctx, settings)
+    if store:
+        store.attach(player, claim)
+    try:
+        return await channel.connect(cls=player)
+    except (Exception, asyncio.CancelledError):
+        if store and store.players.get(channel.guild.id) is player:
+            del store.players[channel.guild.id]
+        raise
+
 async def get_playback_player(ctx: Union[commands.Context, Interaction]):
     player = ctx.guild.voice_client
+    if player and getattr(player, "_restoring_snapshot", False):
+        async with player._snapshot_store.guild_lock(ctx.guild.id):
+            player = ctx.guild.voice_client
     if player and not player.accepts_tracks:
         await player.teardown()
         player = ctx.guild.voice_client
@@ -132,7 +161,9 @@ class Player(VoiceProtocol):
         client: Optional[Client] = None,
         channel: Optional[VoiceChannel] = None,
         ctx: Union[commands.Context, Interaction] = None,
-        settings: dict[str, Any] = None
+        settings: dict[str, Any] = None,
+        *,
+        node: Node = None,
     ):
         self.client: Client = client
         self._bot: Client = client
@@ -152,7 +183,7 @@ class Player(VoiceProtocol):
             self.settings.get("duplicate_track", True), self.get_msg
         )
 
-        self._node = NodePool.get_node()
+        self._node = node or NodePool.get_node()
         self._current: Optional[Track] = None
         self._filters: Filters = Filters()
         self._paused: bool = False
@@ -171,6 +202,7 @@ class Player(VoiceProtocol):
         self._voice_state: dict = {}
         self._voice_left = asyncio.Event()
         self._voice_ready = asyncio.Event()
+        self._audio_ready = asyncio.Event()
         self._voice_update_lock = asyncio.Lock()
         self._voice_dispatched = None
 
@@ -180,6 +212,8 @@ class Player(VoiceProtocol):
         self._controller_retry_at: float = 0.0
         self._controller_retry_channel = None
         self._closing = False
+        self._snapshot_store = None
+        self._restoring_snapshot = False
         self._disconnect_task: Optional[asyncio.Task[None]] = None
         self._request_lock = asyncio.Lock()
         self._advance_lock = asyncio.Lock()
@@ -235,6 +269,7 @@ class Player(VoiceProtocol):
     def accepts_tracks(self) -> bool:
         return (
             not self._closing and self.channel is not None and self.guild.voice_client is self
+            and (not (store := getattr(self, "_snapshot_store", None)) or store.owns(self))
             and (not self._voice_state.get("sessionId") or getattr(self.guild.me, "voice", None) is not None)
         )
 
@@ -372,6 +407,8 @@ class Player(VoiceProtocol):
         async with self._request_lock:
             if self._closing and method == RequestMethod.PATCH:
                 return {}
+            if (store := getattr(self, "_snapshot_store", None)) and not store.owns(self):
+                raise NodeNotAvailable(f"Player lease expired for guild {self.guild.id}")
             uri = f"sessions/{self._node._session_id}/players/{self._guild.id}" + (f"?{query}" if query else "")
             async with asyncio.timeout(10):
                 return await self._node.send(method, query=uri, data=data)
@@ -385,6 +422,8 @@ class Player(VoiceProtocol):
         self._is_connected = state.get("connected")
         self._last_position = state.get("position")
         self._ping = state.get("ping")
+        if audio_ready := getattr(self, "_audio_ready", None):
+            (audio_ready.set if self._is_connected else audio_ready.clear)()
         self._logger.debug(f"Player in {self.guild.name}({self.guild.id}) update state with data {data}")
 
         if self._is_connected:
@@ -420,13 +459,15 @@ class Player(VoiceProtocol):
                 if self._closing:
                     return
                 try:
-                    await self.send(method=RequestMethod.PATCH, data={"voice": data})
+                    response = await self.send(method=RequestMethod.PATCH, data={"voice": data})
                 except (ClientError, TimeoutError):
                     if attempt:
                         self._logger.warning("Lavalink did not acknowledge the voice update")
                 else:
                     self._voice_dispatched = voice
                     self._voice_ready.set()
+                    if (audio_ready := getattr(self, "_audio_ready", None)) and isinstance(response, dict) and response.get("state", {}).get("connected"):
+                        audio_ready.set()
                     return
 
     async def on_voice_server_update(self, data: dict):
@@ -452,6 +493,8 @@ class Player(VoiceProtocol):
 
         self._voice_state.update({"sessionId": data.get("session_id")})
         self.channel = self.guild.get_channel(int(channel_id))
+        if self.channel and getattr(self, "_snapshot_store", None):
+            self.save_snapshot()
 
         state = {**self._voice_state, "event": data} if data.get("token") else self._voice_state
         await self._dispatch_voice_update(state)
@@ -487,6 +530,10 @@ class Player(VoiceProtocol):
         if isinstance(event, TrackStartEvent):
             self._ending_track = self._current
             self._acknowledged_attempt = self._play_attempt
+            self.save_snapshot()
+
+        if isinstance(event, TrackEndEvent) and event.reason != "replaced":
+            self.save_snapshot()
 
         event.dispatch(self._bot)
 
@@ -559,6 +606,7 @@ class Player(VoiceProtocol):
                     "$push": {"history": {"$each": [track.track_id], "$slice": -25}}
                 }))
 
+        self.save_snapshot()
         await self.invoke_controller()
         await self.update_voice_status()
 
@@ -645,7 +693,7 @@ class Player(VoiceProtocol):
                 if not self.controller:
                     self.controller = await dispatch_message(self.context, content=content, view=view, delete_after=None, requires_fetch=True)
 
-            elif not isinstance(view, CompactQueueEnd) and not await self.is_position_fresh():
+            elif not getattr(self, "_restoring_snapshot", False) and not isinstance(view, CompactQueueEnd) and not await self.is_position_fresh():
                 try:
                     await self.controller.delete()
                 except errors.NotFound:
@@ -661,6 +709,8 @@ class Player(VoiceProtocol):
 
             if not self._closing:
                 self._controller_view = view
+                if getattr(self, "_snapshot_store", None):
+                    self.save_snapshot()
             self._controller_retry_at = 0.0
 
         except errors.Forbidden:
@@ -693,6 +743,8 @@ class Player(VoiceProtocol):
             await self.disconnect()
             return
         self._closing = True
+        store = getattr(self, "_snapshot_store", None)
+        was_owner = not store or store.owns(self)
         self._stop_controller_view()
         ended_at = round(time.time())
         await self.destroy()
@@ -708,7 +760,7 @@ class Player(VoiceProtocol):
             except Exception:
                 self._logger.exception("Failed to notify IPC about player shutdown")
 
-        if self.controller is None:
+        if self.controller is None or not was_owner:
             return
         try:
             if task := getattr(self, "_progress_edit_task", None):
@@ -769,6 +821,7 @@ class Player(VoiceProtocol):
         await self.send(method=RequestMethod.PATCH, data=data)
         if unpause:
             self._paused = False
+        self.save_snapshot()
 
     async def stop_playback(self):
         track = self.current
@@ -800,11 +853,17 @@ class Player(VoiceProtocol):
         self._stop_controller_view()
         self._cancel_inactive_cleanup_timer()
         guild = self.guild
+        store = getattr(self, "_snapshot_store", None)
         try:
-            await self._remove_node_player()
+            if store:
+                await store.detach(self)
+            if not store or store.owns(self):
+                await self._remove_node_player()
+            elif self._node.players.get(guild.id) is self:
+                self._node.players.pop(guild.id, None)
         finally:
             try:
-                if guild.voice_client is self and self.channel is not None:
+                if guild.voice_client is self and self.channel is not None and (not store or store.owns(self)):
                     known_session = bool(self._voice_state.get("sessionId"))
                     if not known_session or getattr(guild.me, "voice", None) is not None:
                         try:
@@ -824,6 +883,8 @@ class Player(VoiceProtocol):
                         self.client._connection._remove_voice_client(guild.id)
                 self.channel = None
                 await self._voice_status_updater.close()
+                if store:
+                    await store.disconnected(self)
 
     async def _remove_node_player(self):
         node = self._node
@@ -861,7 +922,8 @@ class Player(VoiceProtocol):
         *,
         start: int = 0,
         end: int = 0,
-        ignore_if_playing: bool = False
+        ignore_if_playing: bool = False,
+        paused: bool = False,
     ) -> Track:
         """Plays a track."""
         if not self._node:
@@ -872,21 +934,29 @@ class Player(VoiceProtocol):
             "track": {"encoded": track.track_id, "userData": {"yamusic_attempt": attempt}},
             "position": str(start or 0)
         }
+        if paused:
+            data["paused"] = True
 
         if end or track.end_time:
             data["endTime"] = str(end or track.end_time)
 
-        previous = self._current, self._play_attempt, self.playback_stopped
+        previous = self._current, self._play_attempt, self.playback_stopped, self._paused
         self._current, self._play_attempt = track, attempt
         self.playback_stopped = False
+        if paused:
+            self._paused = True
         try:
             await self.send(method=RequestMethod.PATCH, query=f"noReplace={ignore_if_playing}", data=data)
         except (Exception, asyncio.CancelledError) as error:
             confirmed = self._acknowledged_attempt == attempt and isinstance(error, (ClientError, TimeoutError))
             if not confirmed:
                 if self._play_attempt == attempt and self._current is track:
-                    self._current, self._play_attempt, self.playback_stopped = previous
+                    self._current, self._play_attempt, self.playback_stopped, self._paused = previous
                 raise
+        if self._play_attempt == attempt:
+            self._last_position = int(start or 0)
+            self._last_update = time.time() * 1000
+            self.save_snapshot()
         if self._node.yt_ratelimit:
             await self._node.yt_ratelimit.handle_request()
 
@@ -919,14 +989,20 @@ class Player(VoiceProtocol):
         self._inactive_cleanup_task = None
         self.inactive_cleanup_at = None
 
-    def _schedule_inactive_cleanup_timer(self) -> None:
+    def _schedule_inactive_cleanup_timer(self, seconds=None) -> None:
         """Schedules per-player cleanup after inactivity."""
         self._cancel_inactive_cleanup_timer()
-        seconds = Config().timer_settings.get("inactive_player_cleanup", 600)
+        if seconds is None:
+            seconds = Config().timer_settings.get("inactive_player_cleanup", 600)
         self.inactive_cleanup_at = int(time.time() + seconds)
         self._inactive_cleanup_task = self.bot.loop.create_task(
             self._inactive_cleanup_timer_worker(seconds)
         )
+        self.save_snapshot()
+
+    def save_snapshot(self):
+        if store := getattr(self, "_snapshot_store", None):
+            store.schedule(self)
 
     async def add_track(self, raw_tracks: Union[Track, List[Track]], *, start_time: int = 0, end_time: int = 0, at_front: bool = False, duplicate: bool = True) -> int:
         """Adds one or more tracks to the queue."""
@@ -959,6 +1035,7 @@ class Player(VoiceProtocol):
                 self._track_load_failures = 0
                 if self.channel.members and len([m for m in self.channel.members if not m.bot]) > 0:
                     self._cancel_inactive_cleanup_timer()
+                self.save_snapshot()
                 if self.is_ipc_connected:
                     await self.send_ws({"op": "addTrack", "tracks": [track.track_id for track in tracks], "position": -1 if is_list else position}, tracks[0].requester)
 
@@ -968,6 +1045,8 @@ class Player(VoiceProtocol):
     async def remove_track(self, index: int, index2: int = None, remove_target: Member = None, requester: Member = None) -> Dict[int, Track]:
         """Removes one or more tracks from the queue."""
         removed_tracks = self.queue.remove(index, index2, remove_target)
+        if removed_tracks:
+            self.save_snapshot()
         if removed_tracks and self.is_ipc_connected:
             await self.send_ws({
                 "op": "removeTrack",
@@ -986,6 +1065,9 @@ class Player(VoiceProtocol):
             raise TrackInvalidPosition("Seek position must be between 0 and the track length")
 
         await self.send(method=RequestMethod.PATCH, data={"position": position})
+        self._last_position = int(position)
+        self._last_update = time.time() * 1000
+        self.save_snapshot()
         if self.is_ipc_connected:
             await self.send_ws({"op": "updatePosition", "position": position}, requester)
 
@@ -995,9 +1077,13 @@ class Player(VoiceProtocol):
     async def set_pause(self, pause: bool, requester: Member = None) -> bool:
         """Sets the pause state of the currently playing track."""
 
-        self._paused = pause
+        position = self.position
         self.pause_votes.clear() if pause else self.resume_votes.clear()
         await self.send(method=RequestMethod.PATCH, data={"paused": pause})
+        self._paused = pause
+        self._last_position = int(position)
+        self._last_update = time.time() * 1000
+        self.save_snapshot()
 
         if self.is_ipc_connected:
             await self.send_ws({"op": "updatePause", "pause": pause}, requester)
@@ -1009,6 +1095,7 @@ class Player(VoiceProtocol):
         """Sets the volume of the player as an integer. Lavalink accepts values from 0 to 500."""
         await self.send(method=RequestMethod.PATCH, data={"volume": volume})
         self._volume = volume
+        self.save_snapshot()
 
         if self.is_ipc_connected:
             await self.send_ws({"op": "updateVolume", "volume": volume}, requester)
@@ -1023,7 +1110,10 @@ class Player(VoiceProtocol):
             raise VoicelinkException(self.get_msg('player.controls.shuffle.error'))
 
         shuffle(replacement)
+        if queue_type == "history" and self.current and self.queue._position:
+            replacement.append(self.current)
         self.queue.replace(queue_type, replacement)
+        self.save_snapshot()
         self.shuffle_votes.clear()
         if self.is_ipc_connected:
             await self.send_ws({
@@ -1037,6 +1127,7 @@ class Player(VoiceProtocol):
     async def swap_track(self, index1: int, index2: int, requester: Member = None) -> Tuple[Track, Track]:
        """Swaps two tracks in the queue at the specified indices."""
        track1, track2 = self.queue.swap(index1, index2)
+       self.save_snapshot()
        if self.is_ipc_connected:
            await self.send_ws({
                 "op": "swapTrack",
@@ -1048,6 +1139,7 @@ class Player(VoiceProtocol):
     async def move_track(self, index: int, new_index: int, requester: Member = None) -> Optional[Track]:
         """Moves a track from its current position to a new position in the queue."""
         moved_track = self.queue.move(index, new_index)
+        self.save_snapshot()
 
         if self.is_ipc_connected:
             await self.send_ws({"op": "moveTrack", "movedTrack": {"index": index, "trackId": moved_track.track_id}, "newIndex": new_index}, requester)
@@ -1063,6 +1155,7 @@ class Player(VoiceProtocol):
             raise VoicelinkException("Invalid repeat mode.")
 
         self.queue._repeat.set_mode(mode)
+        self.save_snapshot()
 
         if self.is_ipc_connected:
             await self.send_ws({"op": "repeatTrack", "repeatMode": mode.name.lower()}, requester)
@@ -1079,6 +1172,7 @@ class Player(VoiceProtocol):
 
         payload = self._filters.get_all_payloads()
         await self.send(method=RequestMethod.PATCH, data={"filters": payload})
+        self.save_snapshot()
         if fast_apply:
             await self.seek(self.position)
 
@@ -1099,6 +1193,7 @@ class Player(VoiceProtocol):
             self.queue.history_clear(self.is_playing)
         elif queue_type == "queue":
             self.queue.clear()
+        self.save_snapshot()
 
         if self.is_ipc_connected:
             await self.send_ws({
@@ -1110,6 +1205,7 @@ class Player(VoiceProtocol):
         self._filters.remove_filter(filter_tag=filter_tag)
         payload = self._filters.get_all_payloads()
         await self.send(method=RequestMethod.PATCH, data={"filters": payload})
+        self.save_snapshot()
         if fast_apply:
             await self.seek(self.position)
 
@@ -1130,6 +1226,7 @@ class Player(VoiceProtocol):
 
         self._filters.reset_filters()
         await self.send(method=RequestMethod.PATCH, data={"filters": {}})
+        self.save_snapshot()
         if fast_apply:
             await self.seek(self.position)
 

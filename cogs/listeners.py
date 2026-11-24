@@ -40,8 +40,23 @@ class Listeners(commands.Cog):
         self.bot = bot
         self.voicelink = voicelink.NodePool()
 
-        bot.loop.create_task(self.start_nodes())
-        bot.loop.create_task(self.restore_last_session_players())
+        self.node_task = bot.loop.create_task(self.start_nodes())
+        if not getattr(bot, "player_recovery", None):
+            bot.loop.create_task(self.restore_last_session_players())
+
+    @commands.Cog.listener()
+    async def on_shard_ready(self, shard_id):
+        if recovery := getattr(self.bot, "player_recovery", None):
+            recovery.ready(shard_id)
+
+    @commands.Cog.listener()
+    async def on_shard_resumed(self, shard_id):
+        await self.on_shard_ready(shard_id)
+
+    @commands.Cog.listener()
+    async def on_shard_disconnect(self, shard_id):
+        if store := getattr(self.bot, "snapshots", None):
+            store.ready_shards.discard(shard_id)
 
     async def start_nodes(self) -> None:
         """Connect and intiate nodes."""
@@ -133,7 +148,7 @@ class Listeners(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voicelink_track_end(self, player: voicelink.Player, track, reason):
-        if reason in ("finished", "loadFailed", "stopped") and not player.playback_stopped:
+        if reason in ("finished", "loadFailed", "stopped") and not player.playback_stopped and not getattr(player, "_restoring_snapshot", False):
             await player.do_next()
 
     @commands.Cog.listener()
@@ -187,6 +202,7 @@ class Listeners(commands.Cog):
 
         if player.dj not in channel.members and listeners:
             player.dj = listeners[0]
+            player.save_snapshot()
 
         if player.is_ipc_connected:
             await player._ipc_client.send({
