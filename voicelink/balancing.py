@@ -20,6 +20,7 @@ class NodeBalancer:
         self.max_age = positive("VOCARD_NODE_STATS_MAX_AGE", 90)
         self.reservation_seconds = 8
         self.reservations = {}
+        self.reservation_lock = asyncio.Lock()
 
     def choose(self, nodes, *, source=None, exclude=None, pending=None):
         choices = []
@@ -42,7 +43,7 @@ class NodeBalancer:
         stats = node.stats
         playing = stats.players_active + reserved
         total = stats.players_total + reserved
-        cpu = max(node.load_cpu, stats.cpu_system_load * .85)
+        cpu = node.load_cpu
         memory = stats.used / max(1, stats.reservable or stats.allocated)
         latency = node.load_latency
         deficit = node.load_deficit
@@ -68,34 +69,37 @@ class NodeBalancer:
             self.reservations[node._identifier].append(time.monotonic() + self.reservation_seconds)
             return node
 
+        async with asyncio.timeout(5), self.reservation_lock:
+            return await self.reserve_shared(nodes, source=source, exclude=exclude)
+
+    async def reserve_shared(self, nodes, *, source, exclude):
         keys = {node._identifier: hashlib.sha256(node._identifier.encode()).hexdigest() for node in nodes}
-        async with asyncio.timeout(5):
-            await self.collection.update_one({"_id": "nodes"}, {"$setOnInsert": {"revision": 0}}, upsert=True)
-            for _ in range(32):
-                document = await self.collection.find_one({"_id": "nodes"})
-                now = time.time()
-                slots = document.get("slots", {})
-                pending = {
-                    identifier: item["count"] for identifier, key in keys.items()
-                    if (item := slots.get(key)) and item["until"].replace(tzinfo=timezone.utc).timestamp() > now
-                }
-                node = self.choose(nodes, source=source, exclude=exclude, pending=pending)
-                key = f"slots.{keys[node._identifier]}"
-                expires = {"$add": ["$$NOW", self.reservation_seconds * 1000]}
-                expired = {"$lte": [{"$ifNull": [f"${key}.until", "$$NOW"]}, "$$NOW"]}
-                result = await self.collection.update_one(
-                    {"_id": "nodes", "revision": document["revision"]},
-                    [{"$set": {
-                        "revision": {"$add": ["$revision", 1]},
-                        key: {
-                            "count": {"$cond": [expired, 1, {"$add": [f"${key}.count", 1]}]},
-                            "until": {"$cond": [expired, expires, f"${key}.until"]},
-                        },
-                    }}],
-                )
-                if result.matched_count:
-                    return node
-                await asyncio.sleep(.01)
+        await self.collection.update_one({"_id": "nodes"}, {"$setOnInsert": {"revision": 0}}, upsert=True)
+        for _ in range(32):
+            document = await self.collection.find_one({"_id": "nodes"})
+            now = time.time()
+            slots = document.get("slots", {})
+            pending = {
+                identifier: item["count"] for identifier, key in keys.items()
+                if (item := slots.get(key)) and item["until"].replace(tzinfo=timezone.utc).timestamp() > now
+            }
+            node = self.choose(nodes, source=source, exclude=exclude, pending=pending)
+            key = f"slots.{keys[node._identifier]}"
+            expires = {"$add": ["$$NOW", self.reservation_seconds * 1000]}
+            expired = {"$lte": [{"$ifNull": [f"${key}.until", "$$NOW"]}, "$$NOW"]}
+            result = await self.collection.update_one(
+                {"_id": "nodes", "revision": document["revision"]},
+                [{"$set": {
+                    "revision": {"$add": ["$revision", 1]},
+                    key: {
+                        "count": {"$cond": [expired, 1, {"$add": [f"${key}.count", 1]}]},
+                        "until": {"$cond": [expired, expires, f"${key}.until"]},
+                    },
+                }}],
+            )
+            if result.matched_count:
+                return node
+            await asyncio.sleep(.01)
         raise NoNodesAvailable("There are no nodes available.")
 
 

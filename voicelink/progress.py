@@ -23,7 +23,8 @@ class RestBudget:
     async def wait(self):
         if self.collection is None:
             async with self.lock:
-                await asyncio.sleep(max(0.0, self.next_at - time.monotonic()))
+                while (delay := self.next_at - time.monotonic()) > 0:
+                    await asyncio.sleep(delay)
                 self.next_at = time.monotonic() + self.spacing / 1000
             return
         async with asyncio.timeout(2):
@@ -36,6 +37,22 @@ class RestBudget:
                 upsert=True, return_document=ReturnDocument.AFTER,
             )
         await asyncio.sleep(max(0.0, (ticket["slot"] - ticket["now"]).total_seconds()))
+
+    async def block(self, seconds):
+        if not math.isfinite(seconds) or seconds <= 0:
+            return
+        if self.collection is None:
+            self.next_at = max(self.next_at, time.monotonic() + seconds)
+            return
+        try:
+            async with asyncio.timeout(1):
+                await self.collection.update_one(
+                    {"_id": "controller"},
+                    [{"$set": {"next": {"$max": ["$next", {"$add": ["$$NOW", math.ceil(seconds * 1000)]}]}}}],
+                    upsert=True,
+                )
+        except Exception:
+            metrics.controller_operations.labels("budget_block_failed").inc()
 
 
 @dataclass

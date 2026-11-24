@@ -135,6 +135,8 @@ async def _connect_player(bot, channel, ctx, *, store=None, claim=None):
 
 async def get_playback_player(ctx: Union[commands.Context, Interaction]):
     player = ctx.guild.voice_client
+    if player and (store := getattr(player, "_snapshot_store", None)) and store.draining:
+        raise NodeNotAvailable(player.get_msg("player.errors.nodeReconnect"))
     if player and getattr(player, "_restoring_snapshot", False):
         async with player._snapshot_store.guild_lock(ctx.guild.id):
             player = ctx.guild.voice_client
@@ -193,6 +195,7 @@ class Player(VoiceProtocol):
         self._is_connected: bool = False
         self._ping: float = 0.0
         self._track_load_failures = 0
+        self._track_ready = asyncio.Event()
         self._play_attempt = None
         self._acknowledged_attempt = None
 
@@ -413,7 +416,7 @@ class Player(VoiceProtocol):
         async with self._request_lock:
             if self._closing and method == RequestMethod.PATCH:
                 return {}
-            if (store := getattr(self, "_snapshot_store", None)) and not store.owns(self):
+            if (store := getattr(self, "_snapshot_store", None)) and (not store.owns(self) or store.draining):
                 raise NodeNotAvailable(self.get_msg("player.errors.nodeReconnect"))
             if (migration := getattr(self, "_migrating_task", None)) and migration is not asyncio.current_task() and "voice" not in data:
                 raise NodeNotAvailable(self.get_msg("player.errors.nodeReconnect"))
@@ -529,6 +532,8 @@ class Player(VoiceProtocol):
             self._acknowledged_attempt = self._play_attempt
             self._current = None
             self._play_attempt = None
+            if track_ready := getattr(self, "_track_ready", None):
+                track_ready.set()
             if event.reason == "loadFailed":
                 self.note_track_failure()
             elif event.reason == "finished":
@@ -541,6 +546,8 @@ class Player(VoiceProtocol):
         if isinstance(event, TrackStartEvent):
             self._ending_track = self._current
             self._acknowledged_attempt = self._play_attempt
+            if track_ready := getattr(self, "_track_ready", None):
+                track_ready.set()
             if started := getattr(self, "_play_request_started", None):
                 metrics.playback_start.observe(max(0, time.time() - started))
                 self._play_request_started = None
@@ -572,8 +579,6 @@ class Player(VoiceProtocol):
             try:
                 async with asyncio.timeout(25):
                     await self._voice_ready.wait()
-                    if audio_ready := getattr(self, "_audio_ready", None):
-                        await audio_ready.wait()
             except TimeoutError:
                 self._logger.warning("Playback is waiting for a Lavalink voice connection")
                 await self.invoke_controller()
@@ -987,17 +992,19 @@ class Player(VoiceProtocol):
         attempt = uuid4().hex
         data = {
             "track": {"encoded": track.track_id, "userData": {"yamusic_attempt": attempt}},
-            "position": str(start or 0)
+            "position": int(start or 0)
         }
         if paused:
             data["paused"] = True
 
         if end or track.end_time:
-            data["endTime"] = str(end or track.end_time)
+            data["endTime"] = int(end or track.end_time)
 
         previous = self._current, self._play_attempt, self.playback_stopped, self._paused
         self.invalidate_progress()
         self._current, self._play_attempt = track, attempt
+        if track_ready := getattr(self, "_track_ready", None):
+            track_ready.clear()
         self._play_request_started = metrics.interaction_started.get()
         self.playback_stopped = False
         if paused:
@@ -1141,7 +1148,9 @@ class Player(VoiceProtocol):
         position = self.position
         self.invalidate_progress()
         self.pause_votes.clear() if pause else self.resume_votes.clear()
-        await self.send(method=RequestMethod.PATCH, data={"paused": pause})
+        response = await self.send(method=RequestMethod.PATCH, data={"paused": pause})
+        if isinstance(response, dict) and isinstance(confirmed := (response.get("state") or {}).get("position"), int):
+            position = confirmed
         self._paused = pause
         self.invalidate_progress()
         self._last_position = int(position)

@@ -169,7 +169,8 @@ class Node:
         previous = self._stats
         self._stats = NodeStats(payload)
         fresh = previous is None or self._stats.uptime < previous.uptime
-        self.load_cpu = self._stats.cpu_process_load if fresh else .7 * self.load_cpu + .3 * self._stats.cpu_process_load
+        cpu = max(self._stats.cpu_process_load, self._stats.cpu_system_load)
+        self.load_cpu = cpu if fresh else .7 * self.load_cpu + .3 * cpu
         if self._stats.frame_deficit is not None:
             self.load_deficit = self._stats.frame_deficit if fresh else .7 * self.load_deficit + .3 * self._stats.frame_deficit
         elif fresh:

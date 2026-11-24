@@ -276,6 +276,10 @@ class SnapshotStore:
     async def write(self, player, *, active):
         started = time.monotonic()
         operation = "save" if active else "invalidate"
+        coordinator = getattr(self.bot, "gateway_coordinator", None)
+        if coordinator and not coordinator.owns_group:
+            metrics.snapshot_operations.labels(operation, "stale_owner").inc()
+            return False
         claim = player._snapshot_claim
         player._snapshot_revision += 1
         revision = player._snapshot_revision
@@ -325,7 +329,8 @@ class SnapshotStore:
         if task := self.writes.get(guild_id):
             await asyncio.shield(task)
         if not self.draining and not player._restoring_snapshot:
-            await self.write(player, active=False)
+            if not await self.write(player, active=False) and self.owns(player):
+                await self.write(player, active=False)
 
     async def disconnected(self, player):
         if self.players.get(player.guild.id) is player:
@@ -343,11 +348,14 @@ class SnapshotStore:
                    and not player._restoring_snapshot]
         try:
             async with asyncio.timeout(8):
-                await asyncio.gather(*(
-                    [self.write(player, active=True) for player in players] + tasks
-                ), return_exceptions=True)
+                await asyncio.gather(*[self.final_checkpoint(player) for player in players], *tasks, return_exceptions=True)
         except TimeoutError:
             log.warning("snapshot_drain_timeout")
+
+    async def final_checkpoint(self, player):
+        async with player._advance_lock, player._request_lock:
+            if player.channel and not player._closing:
+                await self.write(player, active=True)
 
     async def for_shard(self, shard_id, shard_count):
         now = datetime.now(timezone.utc)

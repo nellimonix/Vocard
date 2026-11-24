@@ -10,10 +10,17 @@ import aiohttp
 from aiohttp import web
 
 from voicelink.metrics import discord_trace
-from voicelink.progress import ProgressScheduler
+from voicelink.progress import ProgressScheduler, RestBudget
 
 
 class ProgressBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_global_cooldown_delays_background_attempts(self):
+        budget = RestBudget(20)
+        started = time.monotonic()
+        await budget.block(.04)
+        await budget.wait()
+        self.assertGreaterEqual(time.monotonic() - started, .039)
+
     async def test_coalesces_updates_and_reserves_capacity_for_foreground(self):
         count = 500 if os.getenv("VOCARD_TEST_LOAD") == "1" else 25
         arrivals = []

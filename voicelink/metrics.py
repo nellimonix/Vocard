@@ -124,7 +124,7 @@ def wrap_interaction(parser):
     return wrapped
 
 
-def discord_trace():
+def discord_trace(get_budget=None):
     trace = aiohttp.TraceConfig()
 
     @trace.on_request_start.append
@@ -163,9 +163,13 @@ def discord_trace():
                 scope = "unknown"
             rest_limits.labels(call.method, call.route, scope).inc()
             try:
-                retry_after.labels(scope).observe(max(0, float(headers["Retry-After"])))
+                seconds = max(0, float(headers["Retry-After"]))
             except (KeyError, ValueError):
                 pass
+            else:
+                retry_after.labels(scope).observe(seconds)
+                if scope == "global" and get_budget and (budget := get_budget()):
+                    await budget.block(seconds)
         if 200 <= response.status < 300 and call.route == "/interactions/{webhook_id}/{webhook_token}/callback":
             identifier = request.url.path.split("/")[-3]
             created = discord.utils.snowflake_time(int(identifier)).timestamp()

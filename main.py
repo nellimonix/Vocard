@@ -80,7 +80,7 @@ class Translator(discord.app_commands.Translator):
 
 class Vocard(commands.AutoShardedBot):
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, http_trace=metrics.discord_trace(), enable_debug_events=True, **kwargs)
+        super().__init__(*args, http_trace=metrics.discord_trace(self.progress_budget), enable_debug_events=True, **kwargs)
         self.http.request = metrics.wrap_rest(self.http.request)
         parsers = self._connection.parsers
         parsers["INTERACTION_CREATE"] = metrics.wrap_interaction(parsers["INTERACTION_CREATE"])
@@ -101,11 +101,16 @@ class Vocard(commands.AutoShardedBot):
         self._mongodb_ready = False
         self._setup_finished = False
 
+    def progress_budget(self):
+        return self.progress_scheduler.budget if self.progress_scheduler else None
+
     def dispatch(self, event, /, *args, **kwargs):
         if event == "socket_raw_send":
             opcode = json.loads(args[0]).get("op")
             if opcode in (2, 6):
                 metrics.gateway_events.labels("identify" if opcode == 2 else "resume").inc()
+                if opcode == 2 and not self.gateway_coordinator:
+                    metrics.session_remaining.dec()
         super().dispatch(event, *args, **kwargs)
 
     async def on_message(self, message: discord.Message, /) -> None:

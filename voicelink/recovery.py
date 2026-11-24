@@ -11,7 +11,7 @@ from .mongodb import MongoDBHandler
 from .player import Player
 from .pool import NodePool
 from .queue import QUEUE_TYPES
-from .snapshots import RETENTION, resume_position, restore_filters, restore_queue
+from .snapshots import RETENTION, VERSION, resume_position, restore_filters, restore_queue
 from . import metrics
 from .utils import TempCtx
 
@@ -100,7 +100,7 @@ class PlayerRecovery:
                 if not claim:
                     metrics.restore_events.labels("leased").inc()
                     return False
-                if not claim.get("active") or claim.get("version") not in (0, 1):
+                if not claim.get("active") or claim.get("version") not in (0, VERSION):
                     return True
                 data = claim["snapshot"]
                 channel = guild.get_channel(data["channel_id"]) if guild else None
@@ -166,7 +166,8 @@ class PlayerRecovery:
         current = restore_queue(player, data, version)
         restore_filters(player, data)
         player.settings["autoplay"] = data.get("autoplay", player.autoplay)
-        player._volume = int(data.get("volume", player.volume))
+        volume = int(data.get("volume", player.volume))
+        player._volume = volume
         player.playback_stopped = data.get("stopped", False)
         if data.get("controller_id"):
             channel = player.guild.get_channel_or_thread(data.get("controller_channel_id"))
@@ -192,12 +193,17 @@ class PlayerRecovery:
                 adopted = True
                 metrics.restore_events.labels("lavalink_resumed").inc()
         await player.send(RequestMethod.PATCH, data={
-            "volume": player.volume, "paused": paused if current else False,
+            "volume": volume, "paused": paused if current else False,
             "filters": player.filters.get_all_payloads(),
         })
         player._paused = paused if adopted else False
         if current and not adopted:
             await player.play(current, start=resume_position(current, data.get("position")), paused=paused)
+            async with asyncio.timeout(12):
+                await player._track_ready.wait()
+            if player.current is None:
+                metrics.restore_events.labels("stale_track").inc()
+                await player.do_next()
         elif not current and not player.queue.is_empty and not player.playback_stopped:
             await player.do_next()
         if deadline := data.get("inactive_at"):
