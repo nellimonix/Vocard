@@ -1,5 +1,4 @@
 import argparse
-import fcntl
 import json
 import subprocess
 import tempfile
@@ -144,6 +143,8 @@ def main():
     if args.command == "build":
         build(args)
         return
+    import fcntl
+
     lock = args.versions.with_suffix(args.versions.suffix + ".lock")
     with lock.open("a") as file:
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)

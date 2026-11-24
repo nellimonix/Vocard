@@ -4,8 +4,9 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, call, patch
 
+from ops.rollout_shards import Rollout
 from voicelink.shards import GatewayCoordinator, ShardPlan, startup_timeout
 
 
@@ -51,3 +52,28 @@ class GatewayCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         coordinator.lease_deadline = 0
         with self.assertRaisesRegex(RuntimeError, "lost its shard lease"):
             await coordinator.identify(0)
+
+
+class RolloutTests(unittest.TestCase):
+    def test_failed_group_returns_to_verified_previous_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({"groups": {"a": [0], "b": [1]}}))
+            journal = root / "deployments.jsonl"
+            rollout = Rollout(SimpleNamespace(
+                plan=plan, journal=journal, compose=root / "compose.yml", versions=root / "versions.json",
+            ))
+            rollout.container = Mock(side_effect=lambda group: f"container-{group}")
+            rollout.readiness = Mock(return_value={"ready": True, "ready_shards": [1]})
+            rollout.revision = Mock(return_value="sha256:previous")
+            rollout.switch = Mock(side_effect=[TimeoutError, {"ready": True, "ready_shards": [0]}])
+            with patch("ops.rollout_shards.run", return_value="sha256:candidate"):
+                with self.assertRaises(TimeoutError):
+                    rollout.roll(["a", "b"], "bot:candidate")
+            rollout.switch.assert_has_calls([call("a", "bot:candidate"), call("a", "vocard-rollback:previous")])
+            rollout.readiness.assert_called_once_with("container-b")
+            events = [json.loads(line) for line in journal.read_text().splitlines()]
+            self.assertEqual([(row["event"], row["group"]) for row in events], [
+                ("shard_rollout_failed", "a"), ("shard_rollback_ready", "a"),
+            ])
