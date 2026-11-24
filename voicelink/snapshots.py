@@ -200,18 +200,26 @@ class SnapshotStore:
     async def acquire(self, guild_id):
         if self.draining:
             return None
-        now = datetime.now(timezone.utc)
+        started = time.monotonic()
         try:
             async with asyncio.timeout(5):
-                return await self.collection.find_one_and_update(
-                    {"_id": guild_id, "$or": [{"lease_until": {"$lte": now}}, {"lease_until": {"$exists": False}}]},
-                    {
-                        "$set": {"owner": self.owner, "lease_until": now + LEASE, "expires_at": now + RETENTION},
-                        "$setOnInsert": {"active": False, "shard_key": guild_id >> 22, "revision": 0},
-                        "$inc": {"generation": 1},
-                    },
-                    upsert=True, return_document=ReturnDocument.AFTER,
+                await self.collection.update_one(
+                    {"_id": guild_id},
+                    {"$setOnInsert": {"active": False, "shard_key": guild_id >> 22, "revision": 0}},
+                    upsert=True,
                 )
+                claim = await self.collection.find_one_and_update(
+                    {"_id": guild_id, "$expr": {"$lte": [{"$ifNull": ["$lease_until", "$$NOW"]}, "$$NOW"]}},
+                    [{"$set": {
+                        "owner": self.owner, "lease_until": mongo_deadline(LEASE),
+                        "expires_at": mongo_deadline(RETENTION),
+                        "generation": {"$add": [{"$ifNull": ["$generation", 0]}, 1]},
+                    }}],
+                    return_document=ReturnDocument.AFTER,
+                )
+                if claim:
+                    claim["deadline"] = started + LEASE.total_seconds()
+                return claim
         except DuplicateKeyError:
             return None
 
@@ -227,7 +235,7 @@ class SnapshotStore:
         try:
             async with asyncio.timeout(5):
                 await self.collection.update_one(
-                    self.selector(claim), {"$set": {"lease_until": datetime.now(timezone.utc)}},
+                    self.selector(claim), {"$currentDate": {"lease_until": True}},
                 )
         except Exception as error:
             log.warning("snapshot_release_failed error=%s", type(error).__name__)
@@ -235,11 +243,14 @@ class SnapshotStore:
     async def invalidate(self, claim):
         async with asyncio.timeout(5):
             await self.collection.update_one(
-                self.selector(claim), {"$set": {"active": False}, "$unset": {"snapshot": ""}},
+                self.active_owner(claim), {"$set": {"active": False}, "$unset": {"snapshot": ""}},
             )
 
     def selector(self, claim):
         return {"_id": claim["_id"], "owner": self.owner, "generation": claim["generation"]}
+
+    def active_owner(self, claim):
+        return {**self.selector(claim), "$expr": {"$gt": ["$lease_until", "$$NOW"]}}
 
     def schedule(self, player, *, active=True):
         if self.draining or (active and (player._closing or player._restoring_snapshot)):
@@ -268,28 +279,27 @@ class SnapshotStore:
         claim = player._snapshot_claim
         player._snapshot_revision += 1
         revision = player._snapshot_revision
-        now = datetime.now(timezone.utc)
         selector = {
-            **self.selector(claim), "lease_until": {"$gt": now},
+            **self.active_owner(claim),
             "revision": {"$lt": revision},
         }
         try:
             shard_count = self.bot.shard_count
             values = {
                 "version": VERSION, "revision": revision, "active": active,
-                "updated_at": now, "expires_at": now + RETENTION, "lease_until": now + LEASE,
+                "updated_at": "$$NOW", "expires_at": mongo_deadline(RETENTION), "lease_until": mongo_deadline(LEASE),
                 "shard_count": shard_count, "shard_id": (claim["_id"] >> 22) % shard_count,
             }
             if active:
-                values["snapshot"] = player_snapshot(player)
-            update = {"$set": values}
+                values["snapshot"] = {"$literal": player_snapshot(player)}
+            update = [{"$set": values}]
             if not active:
-                update["$unset"] = {"snapshot": ""}
+                update.append({"$unset": "snapshot"})
             async with asyncio.timeout(8):
                 async with self.write_slots:
                     result = await self.collection.update_one(selector, update)
             if result.matched_count:
-                claim["lease_until"] = now + LEASE
+                claim["deadline"] = started + LEASE.total_seconds()
                 player._snapshot_due = time.monotonic() + min(self.interval, LEASE.total_seconds() / 3)
                 metrics.snapshot_operations.labels(operation, "ok").inc()
                 return True
@@ -326,15 +336,16 @@ class SnapshotStore:
         self.draining = True
         if self.worker:
             self.worker.cancel()
-        for task in self.restoring.values():
+        tasks = list(self.restoring.values())
+        for task in tasks:
             task.cancel()
         players = [player for player in self.players.values() if player.channel and not player._closing
                    and not player._restoring_snapshot]
         try:
             async with asyncio.timeout(8):
                 await asyncio.gather(*(
-                    self.write(player, active=True) for player in players
-                ))
+                    [self.write(player, active=True) for player in players] + tasks
+                ), return_exceptions=True)
         except TimeoutError:
             log.warning("snapshot_drain_timeout")
 
@@ -352,9 +363,10 @@ class SnapshotStore:
         async for document in self.collection.find(query):
             yield document
 
-    @staticmethod
-    def owns(player):
-        until = player._snapshot_claim["lease_until"]
-        if until.tzinfo is None:
-            until = until.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) < until
+    def owns(self, player):
+        coordinator = getattr(self.bot, "gateway_coordinator", None)
+        return time.monotonic() < player._snapshot_claim["deadline"] and (not coordinator or coordinator.owns_group)
+
+
+def mongo_deadline(delay):
+    return {"$add": ["$$NOW", int(delay.total_seconds() * 1000)]}

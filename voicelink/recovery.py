@@ -24,6 +24,8 @@ class PlayerRecovery:
         self.store = store
         self.slots = asyncio.Semaphore(store.parallelism)
         self.legacy_imported = asyncio.Event()
+        self.completed_shards = set()
+        self.restored_guilds = set()
 
     async def import_legacy(self, records):
         now = datetime.now(timezone.utc)
@@ -77,6 +79,7 @@ class PlayerRecovery:
                 log.warning("snapshot_shard_failed shard=%s error=%s", shard_id, type(error).__name__)
                 retry = True
             if not retry:
+                self.completed_shards.add(shard_id)
                 return
 
     async def restore_guild(self, guild_id, shard_id):
@@ -110,7 +113,7 @@ class PlayerRecovery:
                 if not permissions.connect or not permissions.speak:
                     metrics.restore_events.labels("voice_permissions").inc()
                     log.info("snapshot_restore_skipped guild=%s reason=voice_permissions", guild_id)
-                    return False
+                    return True
                 settings = dict(await MongoDBHandler.get_settings(guild_id))
                 if queue_type := data.get("queue", {}).get("type"):
                     if queue_type in QUEUE_TYPES:
@@ -135,6 +138,7 @@ class PlayerRecovery:
                 if last_saved:
                     metrics.snapshot_age.observe(max(0, time.time() - last_saved.replace(tzinfo=timezone.utc).timestamp()))
                 metrics.restore_events.labels("restored").inc()
+                self.restored_guilds.add(guild_id)
                 log.info("snapshot_restored guild=%s shard=%s", guild_id, shard_id)
                 return True
             except (Exception, asyncio.CancelledError) as error:

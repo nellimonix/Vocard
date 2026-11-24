@@ -91,7 +91,7 @@ class SnapshotWriteTests(unittest.IsolatedAsyncioTestCase):
         row = {"revision": 4, "generation": 2}
 
         async def update(selector, update):
-            values = update["$set"]
+            values = update[0]["$set"]
             if values["active"]:
                 entered.set()
                 await finish.wait()

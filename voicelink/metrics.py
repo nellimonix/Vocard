@@ -178,7 +178,7 @@ def discord_trace():
     return trace
 
 
-async def start_exporter():
+async def start_exporter(readiness=None):
     port = int(os.getenv("VOCARD_METRICS_PORT", "0"))
     if not port:
         return None
@@ -188,6 +188,11 @@ async def start_exporter():
 
     app = web.Application()
     app.router.add_get("/metrics", metrics)
+    if readiness:
+        async def ready(request):
+            data = await readiness()
+            return web.json_response(data, status=200 if data["ready"] else 503)
+        app.router.add_get("/readyz", ready)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
