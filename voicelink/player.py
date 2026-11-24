@@ -210,6 +210,8 @@ class Player(VoiceProtocol):
         self.controller: Union[Message, PartialMessage] = None
         self._controller_view: Optional[InteractiveController] = None
         self._progress_edit_task: Optional[asyncio.Task[None]] = None
+        self._progress_generation = 0
+        self._progress_blocked_generation = None
         self._controller_retry_at: float = 0.0
         self._controller_retry_channel = None
         self._closing = False
@@ -518,6 +520,7 @@ class Player(VoiceProtocol):
         event = event_class(data, self)
 
         if isinstance(event, TrackEndEvent) and event.reason != "replaced":
+            self.invalidate_progress()
             self._acknowledged_attempt = self._play_attempt
             self._current = None
             self._play_attempt = None
@@ -625,6 +628,7 @@ class Player(VoiceProtocol):
             })
 
     def _stop_controller_view(self):
+        Player.invalidate_progress(self)
         view = getattr(self, "_controller_view", None)
         self._controller_view = None
         if view is not None:
@@ -645,9 +649,30 @@ class Player(VoiceProtocol):
         if content == view.progress.content:
             metrics.controller_operations.labels("unchanged").inc()
             return
+        if scheduler := getattr(getattr(self, "_bot", None), "progress_scheduler", None):
+            if self._progress_blocked_generation == self._progress_generation:
+                return
+            active = sum(node.player_count for node in NodePool._nodes.values())
+            interval = scheduler.interval(active)
+            view.next_progress_at = now + interval * (.9 + (self.guild.id % 200) / 1000)
+            scheduler.submit(self, self.controller, view)
+            return
         view.next_progress_at = now + 10
         metrics.controller_operations.labels("scheduled").inc()
         self._progress_edit_task = asyncio.create_task(self._edit_controller_progress(self.controller, view, content))
+
+    def invalidate_progress(self):
+        self._progress_generation = getattr(self, "_progress_generation", 0) + 1
+        if scheduler := getattr(getattr(self, "_bot", None), "progress_scheduler", None):
+            scheduler.discard(self)
+
+    def progress_is_current(self, message, view, generation):
+        return (
+            not self._closing and not self._updating and not self.is_paused
+            and self._controller_view is view and not view.is_finished()
+            and self.controller is message and self.current is view.track
+            and generation == self._progress_generation and generation != self._progress_blocked_generation
+        )
 
     async def _edit_controller_progress(self, message, view, content):
         previous = view.progress.content
@@ -659,13 +684,19 @@ class Player(VoiceProtocol):
             async with asyncio.timeout(5):
                 await message.edit(view=view, allowed_mentions=AllowedMentions.none())
             metrics.controller_operations.labels("sent").inc()
-        except (ClientError, errors.HTTPException, TimeoutError):
+        except (ClientError, errors.HTTPException, TimeoutError, metrics.ProgressSuperseded) as error:
+            if isinstance(error, metrics.ProgressSuperseded):
+                metrics.controller_operations.labels("stale").inc()
+                view.progress.content = previous
+                return
             metrics.controller_operations.labels("failed").inc()
+            if isinstance(error, (errors.Forbidden, errors.NotFound)):
+                self._progress_blocked_generation = self._progress_generation
             if view.progress.content == content:
                 view.progress.content = previous
             view.next_progress_at = time.monotonic() + 60
 
-    async def invoke_controller(self):
+    async def invoke_controller(self, *, keep_message=False):
         """Sends or updates the music controller message in the designated channel."""
         if getattr(self, "_closing", False) or not self.settings.get('controller', True) or self._updating or not self.channel:
             return
@@ -679,7 +710,7 @@ class Player(VoiceProtocol):
         view = None
 
         try:
-            if task := getattr(self, "_progress_edit_task", None):
+            if (task := getattr(self, "_progress_edit_task", None)) and not task.cancelled():
                 await asyncio.shield(task)
             if self._closing:
                 return
@@ -706,7 +737,7 @@ class Player(VoiceProtocol):
                 if not self.controller:
                     self.controller = await dispatch_message(self.context, content=content, view=view, delete_after=None, requires_fetch=True)
 
-            elif not getattr(self, "_restoring_snapshot", False) and not isinstance(view, CompactQueueEnd) and not await self.is_position_fresh():
+            elif not keep_message and not getattr(self, "_restoring_snapshot", False) and not isinstance(view, CompactQueueEnd) and not await self.is_position_fresh():
                 try:
                     await self.controller.delete()
                 except errors.NotFound:
@@ -776,7 +807,7 @@ class Player(VoiceProtocol):
         if self.controller is None or not was_owner:
             return
         try:
-            if task := getattr(self, "_progress_edit_task", None):
+            if (task := getattr(self, "_progress_edit_task", None)) and not task.cancelled():
                 await asyncio.shield(task)
             async with asyncio.timeout(5):
                 if self.controller.id == self.settings.get("music_request_channel", {}).get("controller_msg_id"):
@@ -827,6 +858,7 @@ class Player(VoiceProtocol):
 
     async def stop(self, *, unpause: bool = False):
         """Stops the currently playing track."""
+        self.invalidate_progress()
         self._current = None
         data = {'encodedTrack': None}
         if unpause:
@@ -954,6 +986,7 @@ class Player(VoiceProtocol):
             data["endTime"] = str(end or track.end_time)
 
         previous = self._current, self._play_attempt, self.playback_stopped, self._paused
+        self.invalidate_progress()
         self._current, self._play_attempt = track, attempt
         self._play_request_started = metrics.interaction_started.get()
         self.playback_stopped = False
@@ -1078,10 +1111,14 @@ class Player(VoiceProtocol):
         if position < 0 or position > self._current.length:
             raise TrackInvalidPosition("Seek position must be between 0 and the track length")
 
+        self.invalidate_progress()
         await self.send(method=RequestMethod.PATCH, data={"position": position})
         self._last_position = int(position)
         self._last_update = time.time() * 1000
+        self.invalidate_progress()
         self.save_snapshot()
+        if getattr(self.bot, "progress_scheduler", None) and self.controller:
+            await self.invoke_controller(keep_message=True)
         if self.is_ipc_connected:
             await self.send_ws({"op": "updatePosition", "position": position}, requester)
 
@@ -1092,9 +1129,11 @@ class Player(VoiceProtocol):
         """Sets the pause state of the currently playing track."""
 
         position = self.position
+        self.invalidate_progress()
         self.pause_votes.clear() if pause else self.resume_votes.clear()
         await self.send(method=RequestMethod.PATCH, data={"paused": pause})
         self._paused = pause
+        self.invalidate_progress()
         self._last_position = int(position)
         self._last_update = time.time() * 1000
         self.save_snapshot()

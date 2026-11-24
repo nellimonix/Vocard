@@ -40,6 +40,7 @@ from voicelink.utils import dispatch_message, is_expired_interaction_error
 from voicelink.snapshots import SnapshotStore
 from voicelink.recovery import PlayerRecovery
 from voicelink import NodePool, metrics
+from voicelink.progress import ProgressScheduler
 
 class Translator(discord.app_commands.Translator):
     MISSING_TRANSLATOR: dict[str, list[str]] = {}
@@ -92,6 +93,7 @@ class Vocard(commands.AutoShardedBot):
         self._ready_shards = set()
         self._started_at = None
         self._startup_observed = False
+        self.progress_scheduler = None
 
     def dispatch(self, event, /, *args, **kwargs):
         if event == "socket_raw_send":
@@ -152,6 +154,11 @@ class Vocard(commands.AutoShardedBot):
 
         # Connecting to MongoDB
         await MongoDBHandler.init(bot_config.mongodb_url, bot_config.mongodb_name)
+        if os.getenv("VOCARD_SHARED_PROGRESS") == "1":
+            collection = MongoDBHandler._db[f"DiscordBudget_{self.user.id}"]
+        else:
+            collection = None
+        self.progress_scheduler = ProgressScheduler(collection)
         if os.getenv("VOCARD_SNAPSHOTS") == "1":
             self.snapshots = SnapshotStore(MongoDBHandler._db[f"PlayerSnapshots_{self.user.id}"], self)
             await self.snapshots.start()
@@ -235,6 +242,8 @@ class Vocard(commands.AutoShardedBot):
                     metrics.node_stats_age.labels(node._identifier).set(time.monotonic() - node.stats_received_at)
             metrics.player_sessions.labels("active").set(len(players))
             metrics.player_sessions.labels("playing").set(sum(player.is_playing and not player.is_paused for player in players))
+            if self.progress_scheduler:
+                self.progress_scheduler.observe_queue()
             await asyncio.sleep(5)
 
     async def close(self):
@@ -243,6 +252,8 @@ class Vocard(commands.AutoShardedBot):
         await asyncio.shield(self._vocard_close)
 
     async def _close_vocard(self):
+        if self.progress_scheduler:
+            await self.progress_scheduler.close()
         if self.snapshots:
             await self.snapshots.drain()
         try:

@@ -71,6 +71,11 @@ class RestCall:
 current_call = ContextVar("vocard_rest_call", default=None)
 interaction_kind = ContextVar("vocard_interaction_kind", default="unknown")
 interaction_started = ContextVar("vocard_interaction_started", default=None)
+background_budget = ContextVar("vocard_background_budget", default=None)
+
+
+class ProgressSuperseded(Exception):
+    pass
 
 
 def wrap_rest(request):
@@ -124,6 +129,11 @@ def discord_trace():
 
     @trace.on_request_start.append
     async def on_start(session, context, request):
+        if background := background_budget.get():
+            budget, current = background
+            await budget.wait()
+            if not current():
+                raise ProgressSuperseded
         context.started = time.monotonic()
         call = current_call.get()
         context.call = call
@@ -133,7 +143,7 @@ def discord_trace():
             call.attempts += 1
 
     def record(context, status):
-        if call := context.call:
+        if call := getattr(context, "call", None):
             call.completed = time.monotonic()
             call.status = status
             rest_attempts.labels(call.method, call.route, status).inc()
