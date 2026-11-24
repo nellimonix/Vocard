@@ -23,7 +23,9 @@ SOFTWARE.
 
 import discord
 import asyncio
+import json
 import signal
+import time
 import sys
 import os
 import aiohttp
@@ -37,6 +39,7 @@ from voicelink import Config, LangHandler, MongoDBHandler, IPCClient, VoicelinkE
 from voicelink.utils import dispatch_message, is_expired_interaction_error
 from voicelink.snapshots import SnapshotStore
 from voicelink.recovery import PlayerRecovery
+from voicelink import NodePool, metrics
 
 class Translator(discord.app_commands.Translator):
     MISSING_TRANSLATOR: dict[str, list[str]] = {}
@@ -73,7 +76,10 @@ class Translator(discord.app_commands.Translator):
 
 class Vocard(commands.AutoShardedBot):
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, http_trace=metrics.discord_trace(), enable_debug_events=True, **kwargs)
+        self.http.request = metrics.wrap_rest(self.http.request)
+        parsers = self._connection.parsers
+        parsers["INTERACTION_CREATE"] = metrics.wrap_interaction(parsers["INTERACTION_CREATE"])
 
         self.ipc_client: IPCClient
         self.compact_controller = True
@@ -81,6 +87,18 @@ class Vocard(commands.AutoShardedBot):
         self.snapshots = None
         self.player_recovery = None
         self._vocard_close = None
+        self._metrics_server = None
+        self._metrics_task = None
+        self._ready_shards = set()
+        self._started_at = None
+        self._startup_observed = False
+
+    def dispatch(self, event, /, *args, **kwargs):
+        if event == "socket_raw_send":
+            opcode = json.loads(args[0]).get("op")
+            if opcode in (2, 6):
+                metrics.gateway_events.labels("identify" if opcode == 2 else "resume").inc()
+        super().dispatch(event, *args, **kwargs)
 
     async def on_message(self, message: discord.Message, /) -> None:
         # Ignore messages from bots or DMs
@@ -122,6 +140,10 @@ class Vocard(commands.AutoShardedBot):
         await self.process_commands(message)
 
     async def setup_hook(self) -> None:
+        self._started_at = time.monotonic()
+        metrics.install_webhook_metrics()
+        self._metrics_server = await metrics.start_exporter()
+        self._metrics_task = asyncio.create_task(self._collect_metrics())
         if self.application_id is not None:
             try:
                 self.compact_app_emojis = {emoji.name: emoji.id for emoji in await self.fetch_application_emojis()}
@@ -180,6 +202,40 @@ class Vocard(commands.AutoShardedBot):
         func.logger.info("------------------")
 
         bot_config.client_id = self.user.id
+        if not self._startup_observed and self._started_at is not None:
+            self._startup_observed = True
+            metrics.startup_time.observe(time.monotonic() - self._started_at)
+
+    async def on_shard_ready(self, shard_id):
+        self._ready_shards.add(shard_id)
+        metrics.ready_shards.set(len(self._ready_shards))
+        metrics.gateway_events.labels("ready").inc()
+        func.logger.info("shard_ready shard=%s ready=%s assigned=%s", shard_id, len(self._ready_shards),
+                         len(self.shard_ids) if self.shard_ids else self.shard_count)
+
+    async def on_shard_resumed(self, shard_id):
+        self._ready_shards.add(shard_id)
+        metrics.ready_shards.set(len(self._ready_shards))
+        metrics.gateway_events.labels("resumed").inc()
+
+    async def on_shard_disconnect(self, shard_id):
+        self._ready_shards.discard(shard_id)
+        metrics.ready_shards.set(len(self._ready_shards))
+        metrics.gateway_events.labels("disconnect").inc()
+
+    async def _collect_metrics(self):
+        while True:
+            if self.shard_count:
+                metrics.assigned_shards.set(len(self.shard_ids) if self.shard_ids else self.shard_count)
+            players = []
+            for node in NodePool._nodes.values():
+                players.extend(node.players.values())
+                metrics.node_health.labels(node._identifier).set(int(node.is_connected and bool(node._available)))
+                if node.stats_received_at is not None:
+                    metrics.node_stats_age.labels(node._identifier).set(time.monotonic() - node.stats_received_at)
+            metrics.player_sessions.labels("active").set(len(players))
+            metrics.player_sessions.labels("playing").set(sum(player.is_playing and not player.is_paused for player in players))
+            await asyncio.sleep(5)
 
     async def close(self):
         if self._vocard_close is None:
@@ -189,7 +245,13 @@ class Vocard(commands.AutoShardedBot):
     async def _close_vocard(self):
         if self.snapshots:
             await self.snapshots.drain()
-        await super().close()
+        try:
+            await super().close()
+        finally:
+            if self._metrics_task:
+                self._metrics_task.cancel()
+            if self._metrics_server:
+                await self._metrics_server.cleanup()
 
     async def on_command_error(self, ctx: commands.Context, exception, /) -> None:
         if ctx.interaction and is_expired_interaction_error(exception):

@@ -12,6 +12,7 @@ from .player import Player
 from .pool import NodePool
 from .queue import QUEUE_TYPES
 from .snapshots import RETENTION, resume_position, restore_filters, restore_queue
+from . import metrics
 from .utils import TempCtx
 
 log = logging.getLogger("vocard.recovery")
@@ -84,13 +85,17 @@ class PlayerRecovery:
                 return False
             guild = self.bot.get_guild(guild_id)
             if guild and guild.voice_client:
+                metrics.restore_events.labels("already_active").inc()
                 return True
             if guild and guild.unavailable:
+                metrics.restore_events.labels("guild_unavailable").inc()
                 return False
+            started = time.monotonic()
             claim = player = None
             try:
                 claim = await self.store.acquire(guild_id)
                 if not claim:
+                    metrics.restore_events.labels("leased").inc()
                     return False
                 if not claim.get("active") or claim.get("version") not in (0, 1):
                     return True
@@ -98,10 +103,12 @@ class PlayerRecovery:
                 channel = guild.get_channel(data["channel_id"]) if guild else None
                 if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
                     await self.store.invalidate(claim)
+                    metrics.restore_events.labels("voice_channel_missing").inc()
                     log.info("snapshot_restore_skipped guild=%s reason=voice_channel_missing", guild_id)
                     return True
                 permissions = channel.permissions_for(guild.me)
                 if not permissions.connect or not permissions.speak:
+                    metrics.restore_events.labels("voice_permissions").inc()
                     log.info("snapshot_restore_skipped guild=%s reason=voice_permissions", guild_id)
                     return False
                 settings = dict(await MongoDBHandler.get_settings(guild_id))
@@ -124,6 +131,10 @@ class PlayerRecovery:
                 await self.restore_player(player, data, claim["version"])
                 player._restoring_snapshot = False
                 player.save_snapshot()
+                last_saved = claim.get("updated_at")
+                if last_saved:
+                    metrics.snapshot_age.observe(max(0, time.time() - last_saved.replace(tzinfo=timezone.utc).timestamp()))
+                metrics.restore_events.labels("restored").inc()
                 log.info("snapshot_restored guild=%s shard=%s", guild_id, shard_id)
                 return True
             except (Exception, asyncio.CancelledError) as error:
@@ -132,9 +143,12 @@ class PlayerRecovery:
                     claim = None
                 if isinstance(error, asyncio.CancelledError):
                     raise
+                reason = "node_unavailable" if isinstance(error, NoNodesAvailable) else "error"
+                metrics.restore_events.labels(reason).inc()
                 log.warning("snapshot_restore_failed guild=%s error=%s", guild_id, type(error).__name__)
                 return False
             finally:
+                metrics.restore_latency.observe(time.monotonic() - started)
                 if claim and (not player or guild.voice_client is not player):
                     await self.store.release(claim)
 
@@ -166,6 +180,7 @@ class PlayerRecovery:
                 player._last_position = int((existing.get("state") or {}).get("position", 0))
                 player._last_update = time.time() * 1000
                 adopted = True
+                metrics.restore_events.labels("lavalink_resumed").inc()
         await player.send(RequestMethod.PATCH, data={
             "volume": player.volume, "paused": paused if current else False,
             "filters": player.filters.get_all_payloads(),

@@ -73,6 +73,7 @@ from .views.compact_controller import CompactController, CompactIdle, CompactQue
 from .utils import format_ms, dispatch_message
 from .voice_status import VoiceStatusUpdater
 from .snapshots import SnapshotStore
+from . import metrics
 
 if TYPE_CHECKING:
     from .ipc import IPCClient
@@ -462,10 +463,12 @@ class Player(VoiceProtocol):
                     response = await self.send(method=RequestMethod.PATCH, data={"voice": data})
                 except (ClientError, TimeoutError):
                     if attempt:
+                        metrics.voice_events.labels("error").inc()
                         self._logger.warning("Lavalink did not acknowledge the voice update")
                 else:
                     self._voice_dispatched = voice
                     self._voice_ready.set()
+                    metrics.voice_events.labels("accepted").inc()
                     if (audio_ready := getattr(self, "_audio_ready", None)) and isinstance(response, dict) and response.get("state", {}).get("connected"):
                         audio_ready.set()
                     return
@@ -530,6 +533,9 @@ class Player(VoiceProtocol):
         if isinstance(event, TrackStartEvent):
             self._ending_track = self._current
             self._acknowledged_attempt = self._play_attempt
+            if started := getattr(self, "_play_request_started", None):
+                metrics.playback_start.observe(max(0, time.time() - started))
+                self._play_request_started = None
             self.save_snapshot()
 
         if isinstance(event, TrackEndEvent) and event.reason != "replaced":
@@ -637,17 +643,24 @@ class Player(VoiceProtocol):
             return
         content = view.progress_text(track, self._last_position)
         if content == view.progress.content:
+            metrics.controller_operations.labels("unchanged").inc()
             return
         view.next_progress_at = now + 10
+        metrics.controller_operations.labels("scheduled").inc()
         self._progress_edit_task = asyncio.create_task(self._edit_controller_progress(self.controller, view, content))
 
     async def _edit_controller_progress(self, message, view, content):
         previous = view.progress.content
+        if previous == content:
+            metrics.controller_operations.labels("unchanged").inc()
+            return
         view.progress.content = content
         try:
             async with asyncio.timeout(5):
                 await message.edit(view=view, allowed_mentions=AllowedMentions.none())
+            metrics.controller_operations.labels("sent").inc()
         except (ClientError, errors.HTTPException, TimeoutError):
+            metrics.controller_operations.labels("failed").inc()
             if view.progress.content == content:
                 view.progress.content = previous
             view.next_progress_at = time.monotonic() + 60
@@ -942,6 +955,7 @@ class Player(VoiceProtocol):
 
         previous = self._current, self._play_attempt, self.playback_stopped, self._paused
         self._current, self._play_attempt = track, attempt
+        self._play_request_started = metrics.interaction_started.get()
         self.playback_stopped = False
         if paused:
             self._paused = True

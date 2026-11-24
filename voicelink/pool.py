@@ -27,6 +27,7 @@ import asyncio
 import os
 import re
 import aiohttp
+from . import metrics
 import logging
 
 from discord import Client, Member
@@ -106,6 +107,7 @@ class Node:
         self._secure: bool = secure
         self._logger: Optional[logging.Logger] = logger
         self._stats: Optional[NodeStats] = None
+        self.stats_received_at = None
 
         self._websocket_uri: str = f"{'wss' if self._secure else 'ws'}://{self._host}:{self._port}/" + NODE_VERSION + "/websocket"
         self._rest_uri: str = f"{'https' if self._secure else 'http'}://{self._host}:{self._port}"
@@ -247,6 +249,7 @@ class Node:
 
         if op == "stats":
             self._stats = NodeStats(data)
+            self.stats_received_at = asyncio.get_running_loop().time()
             return
 
         if "guildId" in data:
@@ -259,6 +262,20 @@ class Node:
             await player._update_state(data)
 
     async def send(self, method: RequestMethod, query: str, data: Union[dict, str] = {}) -> dict:
+        operation = query.split("?", 1)[0].split("/", 1)[0]
+        if operation not in {"sessions", "loadtracks", "info", "stats", "decodetrack", "decodetracks"}:
+            operation = "other"
+        with metrics.node_latency.labels(operation).time():
+            try:
+                result = await self._send(method, query, data)
+            except Exception:
+                metrics.node_operations.labels(operation, "error").inc()
+                raise
+        outcome = "source_error" if operation == "loadtracks" and isinstance(result, dict) and result.get("loadType") == "error" else "ok"
+        metrics.node_operations.labels(operation, outcome).inc()
+        return result
+
+    async def _send(self, method: RequestMethod, query: str, data: Union[dict, str]) -> dict:
         if not self._available:
             raise NodeNotAvailable(f"The node '{self._identifier}' is unavailable.")
 

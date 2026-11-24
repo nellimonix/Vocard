@@ -15,6 +15,7 @@ from pymongo.errors import DuplicateKeyError
 from .enums import LoopType
 from .filters import Filter
 from .objects import Track
+from . import metrics
 
 log = logging.getLogger("vocard.snapshots")
 VERSION = 1
@@ -32,6 +33,10 @@ class SavedRequester:
     @property
     def mention(self):
         return f"<@{self.id}>"
+
+    @property
+    def display_name(self):
+        return self.name
 
     def __hash__(self):
         return hash(self.id)
@@ -258,6 +263,8 @@ class SnapshotStore:
                 self.writes.pop(player.guild.id, None)
 
     async def write(self, player, *, active):
+        started = time.monotonic()
+        operation = "save" if active else "invalidate"
         claim = player._snapshot_claim
         player._snapshot_revision += 1
         revision = player._snapshot_revision
@@ -284,10 +291,15 @@ class SnapshotStore:
             if result.matched_count:
                 claim["lease_until"] = now + LEASE
                 player._snapshot_due = time.monotonic() + min(self.interval, LEASE.total_seconds() / 3)
+                metrics.snapshot_operations.labels(operation, "ok").inc()
                 return True
+            metrics.snapshot_operations.labels(operation, "stale_owner").inc()
             log.warning("snapshot_write_skipped reason=stale_owner active=%s", active)
         except Exception as error:
+            metrics.snapshot_operations.labels(operation, "error").inc()
             log.warning("snapshot_write_failed error=%s active=%s", type(error).__name__, active)
+        finally:
+            metrics.snapshot_latency.labels(operation).observe(time.monotonic() - started)
         return False
 
     async def checkpoint(self):
