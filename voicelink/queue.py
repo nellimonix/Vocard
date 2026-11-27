@@ -145,8 +145,7 @@ class Queue:
             raise OutofList(self.get_msg("queue.errors.outOfList"))
 
         try:
-            item = self._queue[self._position + target - 1]
-            self._queue.remove(item)
+            item = self._queue.pop(self._position + target - 1)
             self.put_at_index(to, item)
             return item
         except:
@@ -167,8 +166,9 @@ class Queue:
                 if member and track.requester != member:
                     continue
 
-                self._queue.remove(track)
                 removed_tracks[pos + index + i] = track
+            for position in sorted(removed_tracks, reverse=True):
+                del self._queue[position]
 
             return removed_tracks
         except:

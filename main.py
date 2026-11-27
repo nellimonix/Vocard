@@ -22,19 +22,29 @@ SOFTWARE.
 """
 
 import discord
+import asyncio
+import json
+import signal
+import time
 import sys
 import os
 import aiohttp
+from yarl import URL
 import update
 import logging
 import function as func
 
 from discord.ext import commands
 from logging.handlers import TimedRotatingFileHandler
-from voicelink import Config, LangHandler, MongoDBHandler, IPCClient, TrackLoadError, VoicelinkException
+from voicelink import Config, LangHandler, MongoDBHandler, IPCClient, NodePool, TrackLoadError, VoicelinkException, metrics
 from voicelink.utils import dispatch_message, is_expired_interaction_error, track_load_error_text
 from voicelink.diagnostic_alerts import DiscordDiagnostics
 from voicelink.diagnostics import python_trace, record
+from voicelink.snapshots import SnapshotStore
+from voicelink.recovery import PlayerRecovery
+from voicelink.progress import ProgressScheduler
+from voicelink.shards import GatewayCoordinator, ShardPlan, startup_timeout
+from voicelink.balancing import NodeBalancer
 
 class Translator(discord.app_commands.Translator):
     MISSING_TRANSLATOR: dict[str, list[str]] = {}
@@ -71,12 +81,39 @@ class Translator(discord.app_commands.Translator):
 
 class Vocard(commands.AutoShardedBot):
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, http_trace=metrics.discord_trace(self.progress_budget), enable_debug_events=True, **kwargs)
+        self.http.request = metrics.wrap_rest(self.http.request)
+        parsers = self._connection.parsers
+        parsers["INTERACTION_CREATE"] = metrics.wrap_interaction(parsers["INTERACTION_CREATE"])
 
         self.ipc_client: IPCClient
         self.compact_controller = True
         self.compact_app_emojis: dict[str, int] = {}
         self._discord_diagnostics = None
+        self.snapshots = None
+        self.player_recovery = None
+        self._vocard_close = None
+        self._metrics_server = None
+        self._metrics_task = None
+        self._ready_shards = set()
+        self._started_at = None
+        self._startup_observed = False
+        self.progress_scheduler = None
+        self.gateway_coordinator = None
+        self._mongodb_ready = False
+        self._setup_finished = False
+
+    def progress_budget(self):
+        return self.progress_scheduler.budget if self.progress_scheduler else None
+
+    def dispatch(self, event, /, *args, **kwargs):
+        if event == "socket_raw_send":
+            opcode = json.loads(args[0]).get("op")
+            if opcode in (2, 6):
+                metrics.gateway_events.labels("identify" if opcode == 2 else "resume").inc()
+                if opcode == 2 and not self.gateway_coordinator:
+                    metrics.session_remaining.dec()
+        super().dispatch(event, *args, **kwargs)
 
     async def on_message(self, message: discord.Message, /) -> None:
         # Ignore messages from bots or DMs
@@ -120,6 +157,10 @@ class Vocard(commands.AutoShardedBot):
         await self.process_commands(message)
 
     async def setup_hook(self) -> None:
+        self._started_at = time.monotonic()
+        metrics.install_webhook_metrics()
+        self._metrics_server = await metrics.start_exporter(self.readiness)
+        self._metrics_task = asyncio.create_task(self._collect_metrics())
         destination = bot_config.logging.get("discord") or {}
         if destination.get("guild_id") and destination.get("channel_id"):
             self._discord_diagnostics = DiscordDiagnostics(
@@ -136,6 +177,35 @@ class Vocard(commands.AutoShardedBot):
 
         # Connecting to MongoDB
         await MongoDBHandler.init(bot_config.mongodb_url, bot_config.mongodb_name)
+        shard_plan = os.getenv("VOCARD_SHARD_PLAN")
+        if shard_plan:
+            if os.getenv("VOCARD_SNAPSHOTS") != "1":
+                raise RuntimeError("Shard groups require VOCARD_SNAPSHOTS=1")
+            plan = ShardPlan.read(shard_plan)
+            group = os.environ["VOCARD_SHARD_GROUP"]
+            self.gateway_coordinator = GatewayCoordinator(
+                MongoDBHandler._db[f"DiscordGateway_{self.user.id}"], self.http, plan, group, self.close,
+            )
+            await self.gateway_coordinator.start()
+            self.shard_count = plan.count
+            self.shard_ids = list(plan.groups[group])
+        if shard_plan or os.getenv("VOCARD_SHARED_PROGRESS") == "1":
+            collection = MongoDBHandler._db[f"DiscordBudget_{self.user.id}"]
+        else:
+            collection = None
+        self.progress_scheduler = ProgressScheduler(collection)
+        if os.getenv("VOCARD_NODE_BALANCING") == "1":
+            assignments = MongoDBHandler._db[f"LavalinkAssignments_{self.user.id}"] if shard_plan else None
+            NodePool._balancer = NodeBalancer(assignments)
+        if os.getenv("VOCARD_SNAPSHOTS") == "1":
+            self.snapshots = SnapshotStore(MongoDBHandler._db[f"PlayerSnapshots_{self.user.id}"], self)
+            await self.snapshots.start()
+            self.player_recovery = PlayerRecovery(self, self.snapshots)
+            records = func.open_json(Config.LAST_SESSION_FILE_DIR)
+            if records and await self.player_recovery.import_legacy(records):
+                os.replace(Config.LAST_SESSION_FILE_DIR, Config.LAST_SESSION_FILE_DIR.with_suffix(".imported.json"))
+            if not records:
+                self.player_recovery.legacy_imported.set()
 
         # Set translator
         await self.tree.set_translator(Translator())
@@ -158,13 +228,59 @@ class Vocard(commands.AutoShardedBot):
 
         settings = func.open_json("settings.json")
         current_version = settings.get("version", "")
-        if settings.get("_synced_version") != current_version or settings.get("_synced_upstream_version") != update.__version__:
+        sync_commands = not self.shard_ids or 0 in self.shard_ids
+        if sync_commands and (settings.get("_synced_version") != current_version or settings.get("_synced_upstream_version") != update.__version__):
             await self.tree.sync()
             func.update_json("settings.json", {"_synced_version": current_version, "_synced_upstream_version": update.__version__})
 
             for locale_key, values in self.tree.translator.MISSING_TRANSLATOR.items():
                 func.logger.warning(f'Missing translation for "{", ".join(values)}" in "{locale_key}"')
             self.tree.translator.MISSING_TRANSLATOR.clear()
+        self._setup_finished = True
+
+    async def launch_shards(self):
+        if not self.gateway_coordinator:
+            return await super().launch_shards()
+        if self.is_closed():
+            return
+        self._connection.shard_count = self.shard_count
+        self._connection.shard_ids = self.shard_ids
+        for index, shard_id in enumerate(self.shard_ids):
+            if self.is_closed() or not self.gateway_coordinator.owns_group:
+                return
+            await self.launch_shard(URL(self.gateway_coordinator.gateway), shard_id, initial=index == 0)
+
+    async def before_identify_hook(self, shard_id, *, initial=False):
+        if self.gateway_coordinator:
+            await self.gateway_coordinator.identify(shard_id)
+        else:
+            await super().before_identify_hook(shard_id, initial=initial)
+
+    async def readiness(self):
+        expected = set(self.shard_ids or range(self.shard_count or 0))
+        connected = {shard for shard, state in self.shards.items() if not state.is_closed()}
+        ready = expected & connected & self._ready_shards
+        recovery = self.player_recovery
+        recovered = not recovery or expected.issubset(recovery.completed_shards)
+        balancer = NodePool._balancer
+        lavalink = any(
+            node.is_connected and node._available and node._session_id
+            and (not balancer or node.stats_received_at is not None
+                 and time.monotonic() - node.stats_received_at <= balancer.max_age)
+            for node in NodePool._nodes.values()
+        )
+        owner = not self.gateway_coordinator or self.gateway_coordinator.owns_group
+        timeout = self.gateway_coordinator.startup_timeout if self.gateway_coordinator else startup_timeout(
+            len(expected), float(os.getenv("VOCARD_MEASURED_STARTUP_SECONDS", "30")),
+        )
+        return {
+            "ready": bool(expected and ready == expected and recovered and lavalink and self._mongodb_ready and owner
+                          and self._setup_finished and self._vocard_close is None),
+            "expected_shards": sorted(expected), "ready_shards": sorted(ready),
+            "recovered_playback": recovered, "restored_players": len(recovery.restored_guilds) if recovery else 0,
+            "lavalink": bool(lavalink), "mongodb": self._mongodb_ready,
+            "startup_timeout": timeout,
+        }
 
     async def on_ready(self):
         func.logger.info("------------------")
@@ -177,11 +293,76 @@ class Vocard(commands.AutoShardedBot):
         func.logger.info("------------------")
 
         bot_config.client_id = self.user.id
+        if not self._startup_observed and self._started_at is not None:
+            self._startup_observed = True
+            metrics.startup_time.observe(time.monotonic() - self._started_at)
+
+    async def on_shard_ready(self, shard_id):
+        self._ready_shards.add(shard_id)
+        metrics.ready_shards.set(len(self._ready_shards))
+        metrics.gateway_events.labels("ready").inc()
+        func.logger.info("shard_ready shard=%s ready=%s assigned=%s", shard_id, len(self._ready_shards),
+                         len(self.shard_ids) if self.shard_ids else self.shard_count)
+
+    async def on_shard_resumed(self, shard_id):
+        self._ready_shards.add(shard_id)
+        metrics.ready_shards.set(len(self._ready_shards))
+        metrics.gateway_events.labels("resumed").inc()
+
+    async def on_shard_disconnect(self, shard_id):
+        self._ready_shards.discard(shard_id)
+        metrics.ready_shards.set(len(self._ready_shards))
+        metrics.gateway_events.labels("disconnect").inc()
+        if self.player_recovery:
+            self.player_recovery.completed_shards.discard(shard_id)
+
+    async def _collect_metrics(self):
+        while True:
+            if MongoDBHandler._db is not None:
+                try:
+                    async with asyncio.timeout(2):
+                        await MongoDBHandler._db.command("ping")
+                    self._mongodb_ready = True
+                except Exception:
+                    self._mongodb_ready = False
+            if self.shard_count:
+                metrics.assigned_shards.set(len(self.shard_ids) if self.shard_ids else self.shard_count)
+            players = []
+            for node in NodePool._nodes.values():
+                players.extend(node.players.values())
+                metrics.node_health.labels(node._identifier).set(int(node.is_connected and bool(node._available)))
+                if node.stats_received_at is not None:
+                    metrics.node_stats_age.labels(node._identifier).set(time.monotonic() - node.stats_received_at)
+            metrics.player_sessions.labels("active").set(len(players))
+            metrics.player_sessions.labels("playing").set(sum(player.is_playing and not player.is_paused for player in players))
+            if self.progress_scheduler:
+                self.progress_scheduler.observe_queue()
+            await asyncio.sleep(5)
 
     async def close(self):
-        if self._discord_diagnostics is not None:
-            await self._discord_diagnostics.close()
-        await super().close()
+        if self._vocard_close is None:
+            self._vocard_close = asyncio.create_task(self._close_vocard())
+        await asyncio.shield(self._vocard_close)
+
+    async def _close_vocard(self):
+        if self.progress_scheduler:
+            await self.progress_scheduler.close()
+        if self.snapshots:
+            await self.snapshots.drain()
+            await asyncio.gather(*(voice.disconnect(force=True) for voice in self.voice_clients), return_exceptions=True)
+        try:
+            if self._discord_diagnostics is not None:
+                await self._discord_diagnostics.close()
+        finally:
+            try:
+                await super().close()
+            finally:
+                if self._metrics_task:
+                    self._metrics_task.cancel()
+                if self._metrics_server:
+                    await self._metrics_server.cleanup()
+                if self.gateway_coordinator:
+                    await self.gateway_coordinator.stop()
 
     async def on_command_error(self, ctx: commands.Context, exception, /) -> None:
         if ctx.interaction and is_expired_interaction_error(exception):
@@ -291,5 +472,17 @@ bot = Vocard(
     intents=intents
 )
 
+async def run():
+    loop = asyncio.get_running_loop()
+    if os.name != "nt":
+        loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(bot.close()))
+    async with bot:
+        await bot.start(bot_config.token)
+
+
 if __name__ == "__main__":
-    bot.run(bot_config.token, root_logger=True)
+    discord.utils.setup_logging(root=True)
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        pass

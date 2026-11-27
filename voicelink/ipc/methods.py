@@ -314,6 +314,7 @@ async def toggleAutoplay(player: Player, member: Member, data: Dict) -> Dict:
 
     check = data.get("status", False)
     player.settings['autoplay'] = check
+    player.save_snapshot()
 
     if not player.is_playing:
         await player.do_next()

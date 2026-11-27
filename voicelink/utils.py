@@ -113,6 +113,11 @@ class NodeStats:
         self.players_active: int = data.get("playingPlayers")
         self.players_total: int = data.get("players")
         self.uptime: int = data.get("uptime")
+        frames = data.get("frameStats") or {}
+        sent = max(0, frames.get("sent", 0))
+        deficit = max(0, frames.get("deficit", 0))
+        nulled = max(0, frames.get("nulled", 0))
+        self.frame_deficit = max(deficit, nulled) / max(1, sent + deficit) if frames else None
 
     def __repr__(self) -> str:
         return f"<Voicelink.NodeStats total_players={self.players_total!r} playing_active={self.players_active!r}>"
