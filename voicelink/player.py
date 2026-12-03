@@ -192,6 +192,8 @@ class Player(VoiceProtocol):
         self._current: Optional[Track] = None
         self._filters: Filters = Filters()
         self._paused: bool = False
+        self.paused_since: Optional[float] = None
+        self._pause_cleanup_task: Optional[asyncio.Task[None]] = None
         self.playback_stopped = False
         self._is_connected: bool = False
         self._ping: float = 0.0
@@ -349,6 +351,7 @@ class Player(VoiceProtocol):
             },
             "dj": self.dj.id,
             "is_paused": self.is_paused,
+            "paused_since": self.paused_since,
             "position": self.position,
             "autoplay": self.autoplay
         }
@@ -537,6 +540,7 @@ class Player(VoiceProtocol):
             self.invalidate_progress()
             self._acknowledged_attempt = self._play_attempt
             self._current = None
+            self.update_pause_timer()
             self._play_attempt = None
             if track_ready := getattr(self, "_track_ready", None):
                 track_ready.set()
@@ -580,6 +584,7 @@ class Player(VoiceProtocol):
 
         if self._paused:
             self._paused = False
+            self.update_pause_timer()
 
         if not self.queue.is_empty:
             try:
@@ -887,6 +892,8 @@ class Player(VoiceProtocol):
         await self.send(method=RequestMethod.PATCH, data=data)
         if unpause:
             self._paused = False
+        if self._current is None:
+            self.update_pause_timer()
         self.save_snapshot()
 
     async def stop_playback(self):
@@ -901,6 +908,7 @@ class Player(VoiceProtocol):
             self.playback_stopped = False
             if self._current is None:
                 self._current = track
+                self.update_pause_timer()
             raise
         self.queue.clear()
         self._schedule_inactive_cleanup_timer()
@@ -910,6 +918,7 @@ class Player(VoiceProtocol):
     async def disconnect(self, *, force: bool = False):
         """Disconnects the player from voice."""
         self._closing = True
+        self._cancel_pause_timer()
         self._voice_ready.set()
         if self._disconnect_task is None:
             self._disconnect_task = asyncio.create_task(self._disconnect())
@@ -1010,20 +1019,32 @@ class Player(VoiceProtocol):
         self.invalidate_progress()
         self._current, self._play_attempt = track, attempt
         if track_ready := getattr(self, "_track_ready", None):
+            previous_ready = track_ready.is_set()
             track_ready.clear()
         self._play_request_started = metrics.interaction_started.get()
         self.playback_stopped = False
-        if paused:
-            self._paused = True
+        self._paused = paused
         try:
-            await self.send(method=RequestMethod.PATCH, query=f"noReplace={ignore_if_playing}", data=data)
+            response = await self.send(method=RequestMethod.PATCH, query=f"noReplace={ignore_if_playing}", data=data)
         except (Exception, asyncio.CancelledError) as error:
             confirmed = self._acknowledged_attempt == attempt and isinstance(error, (ClientError, TimeoutError))
             if not confirmed:
                 if self._play_attempt == attempt and self._current is track:
                     self._current, self._play_attempt, self.playback_stopped, self._paused = previous
+                    self.update_pause_timer()
                 raise
+        else:
+            if ignore_if_playing and self._play_attempt == attempt and isinstance(response, dict):
+                playing = response.get("track") or {}
+                playing_attempt = (playing.get("userData") or {}).get("yamusic_attempt")
+                if previous[0] and playing.get("encoded") == previous[0].track_id and playing_attempt != attempt:
+                    self._current, self._play_attempt, self.playback_stopped, self._paused = previous
+                    if track_ready and previous_ready:
+                        track_ready.set()
+                    self.update_pause_timer()
+                    return track
         if self._play_attempt == attempt:
+            self.update_pause_timer()
             self._last_position = int(start or 0)
             self._last_update = time.time() * 1000
             self.save_snapshot()
@@ -1158,6 +1179,7 @@ class Player(VoiceProtocol):
         if isinstance(response, dict) and isinstance(confirmed := (response.get("state") or {}).get("position"), int):
             position = confirmed
         self._paused = pause
+        self.update_pause_timer()
         self.invalidate_progress()
         self._last_position = int(position)
         self._last_update = time.time() * 1000
@@ -1168,6 +1190,43 @@ class Player(VoiceProtocol):
 
         self._logger.debug(f"Player in {self.guild.name}({self.guild.id}) has been {'paused' if pause else 'resumed'}.")
         return self._paused
+
+    def _cancel_pause_timer(self) -> None:
+        if self._pause_cleanup_task is not None:
+            self._pause_cleanup_task.cancel()
+            self._pause_cleanup_task = None
+
+    def update_pause_timer(self, *, since: Optional[float] = None) -> None:
+        if not self._paused or self.current is None:
+            self.paused_since = None
+        elif since is not None and since != self.paused_since:
+            self._cancel_pause_timer()
+            self.paused_since = since
+        elif self.paused_since is None:
+            self.paused_since = time.time()
+        if self.paused_since is None or self.settings.get("24/7") or self._closing or self._restoring_snapshot:
+            self._cancel_pause_timer()
+        elif self._pause_cleanup_task is None:
+            delay = max(0, self.paused_since + 3600 - time.time())
+            self._pause_cleanup_task = asyncio.create_task(self._leave_after_pause(delay))
+
+    async def _leave_after_pause(self, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            async with self._advance_lock, self._request_lock:
+                if self._closing or not self._paused or self.current is None or self.settings.get("24/7"):
+                    return
+                if self.guild.voice_client is not self or self.node.players.get(self.guild.id) is not self:
+                    return
+                if self._snapshot_store and (self._snapshot_store.draining or not self._snapshot_store.owns(self)):
+                    return
+            self._pause_cleanup_task = None
+            await self.teardown()
+        except Exception:
+            self._logger.exception("Failed to clean up paused player for guild %s", self.guild.id)
+        finally:
+            if self._pause_cleanup_task is asyncio.current_task():
+                self._pause_cleanup_task = None
 
     async def set_volume(self, volume: int, requester: Member = None) -> int:
         """Sets the volume of the player as an integer. Lavalink accepts values from 0 to 500."""

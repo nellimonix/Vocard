@@ -703,6 +703,9 @@ async def updateSettings(bot: commands.Bot, data: Dict) -> None:
             del data[key]
 
     await MongoDBHandler.update_settings(guild.id, {"$set": data})
+    if "24/7" in data and guild.voice_client:
+        guild.voice_client.settings["24/7"] = data["24/7"]
+        guild.voice_client.update_pause_timer()
 
 METHODS: Dict[str, Union[SystemMethod, PlayerMethod]] = {
     "initBot": SystemMethod(initBot, credit=0),

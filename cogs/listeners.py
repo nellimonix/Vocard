@@ -130,6 +130,7 @@ class Listeners(commands.Cog):
 
                     if is_paused := data.get("is_paused"):
                         await player.set_pause(is_paused, self.bot.user)
+                        player.update_pause_timer(since=data.get("paused_since"))
 
                     if position := data.get("position"):
                         await player.seek(int(position), self.bot.user)

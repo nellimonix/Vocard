@@ -22,7 +22,7 @@ class SnapshotTests(unittest.TestCase):
             context=SimpleNamespace(channel=SimpleNamespace(id=11)),
             controller=None, current=None, _last_position=0, position=0,
             node=SimpleNamespace(_identifier="PRIMARY"),
-            settings={}, dj=self.user, _paused=False, _play_attempt=None, autoplay=False,
+            settings={}, dj=self.user, _paused=False, paused_since=None, _play_attempt=None, autoplay=False,
             volume=100, playback_stopped=False, inactive_cleanup_at=None,
             filters=SimpleNamespace(get_filters=list),
         )
@@ -42,7 +42,10 @@ class SnapshotTests(unittest.TestCase):
         self.player.queue._repeat_position = 1
         self.player.queue._repeat.set_mode(LoopType.QUEUE)
         self.player.current = second
+        self.player._paused = True
+        self.player.paused_since = 1000.5
         data = player_snapshot(self.player)
+        self.assertEqual(data["paused_since"], 1000.5)
         restored = restore_queue(self.player, data)
         self.assertIs(restored, self.player.queue._queue[1])
         self.assertIsNot(restored, self.player.queue._queue[0])

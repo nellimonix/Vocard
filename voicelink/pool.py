@@ -480,10 +480,8 @@ class Node:
                     await player._dispatch_voice_update(player._voice_state)
 
                 if player.current:
-                    await player.play(track=player.current, start=min(player._last_position, player.current.length))
-
-                    if player.is_paused:
-                        await player.set_pause(True)
+                    await player.play(track=player.current, start=min(player._last_position, player.current.length),
+                                      paused=player._paused)
             except:
                 await player.teardown()
             await asyncio.sleep(2)

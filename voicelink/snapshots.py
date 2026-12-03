@@ -79,6 +79,7 @@ def player_snapshot(player):
         },
         "dj": player.dj.id,
         "is_paused": player._paused,
+        "paused_since": player.paused_since,
         "position": int(position),
         "play_attempt": player._play_attempt,
         "autoplay": player.autoplay,

@@ -18,7 +18,7 @@ from voicelink.voice_status import VoiceStatusUpdater
 
 
 def connected_player(logger, channel):
-    guild = SimpleNamespace(id=42, voice_client=None, change_voice_state=AsyncMock())
+    guild = SimpleNamespace(id=42, name="test", voice_client=None, change_voice_state=AsyncMock())
     channel.guild = guild
     channel._get_voice_client_key = Mock(return_value=(guild.id, None))
     clear_client = Mock(side_effect=lambda _: setattr(guild, "voice_client", None))
@@ -258,6 +258,149 @@ class PlayerDisconnectTests(unittest.IsolatedAsyncioTestCase):
         self.player = connected_player(Mock(), SimpleNamespace(id=42))
         self.guild = self.player.guild
         self.node = self.player.node
+
+    async def test_hour_of_pause_leaves_occupied_channel_and_releases_node(self):
+        self.player.channel.members = [SimpleNamespace(bot=False)]
+        track = SimpleNamespace(length=300000, track_id="first")
+        self.player._current = track
+        self.player.queue.put(track)
+        armed = asyncio.Event()
+        deadline = asyncio.Event()
+
+        async def sleep(delay):
+            self.assertEqual(delay, 3600)
+            armed.set()
+            await deadline.wait()
+
+        with patch("voicelink.player.asyncio.sleep", side_effect=sleep) as sleeper, patch.object(MongoDBHandler, "queue_player_shutdown"):
+            with patch("voicelink.player.time.time", return_value=1000):
+                await self.player.set_pause(True)
+            await armed.wait()
+            timer = self.player._pause_cleanup_task
+            with patch("voicelink.player.time.time", return_value=4599.9):
+                await self.player.set_pause(True)
+            self.assertIs(self.player._pause_cleanup_task, timer)
+            self.assertIs(self.guild.voice_client, self.player)
+            deadline.set()
+            await timer
+            sleeper.assert_awaited_once()
+        self.assertIsNone(self.player._pause_cleanup_task)
+        self.assertIsNone(self.guild.voice_client)
+        self.assertEqual(self.node.players, {})
+        self.node.send.assert_awaited_with(RequestMethod.DELETE, "sessions/session/players/42")
+        self.guild.change_voice_state.assert_awaited_once_with(channel=None)
+
+    async def test_resume_before_deadline_and_new_pause_gets_a_full_hour(self):
+        self.player._current = SimpleNamespace(length=300000)
+        with patch("voicelink.player.time.time", return_value=1000):
+            await self.player.set_pause(True)
+        first = self.player._pause_cleanup_task
+        with patch("voicelink.player.time.time", return_value=4599):
+            await self.player.set_pause(False)
+            self.assertIsNone(self.player.paused_since)
+            self.assertIsNone(self.player._pause_cleanup_task)
+            await self.player.set_pause(True)
+        second = self.player._pause_cleanup_task
+        self.assertIsNot(first, second)
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.assertIs(self.guild.voice_client, self.player)
+        self.assertEqual(self.player.paused_since, 4599)
+        await self.player.disconnect()
+        self.assertTrue(second.cancelled())
+        self.assertIsNone(self.player._pause_cleanup_task)
+
+    async def test_expired_pause_respects_247_and_inflight_resume(self):
+        self.player._current = SimpleNamespace(length=300000)
+        self.player._paused = True
+        self.player.update_pause_timer(since=1000)
+        first = self.player._pause_cleanup_task
+        self.player.settings["24/7"] = True
+        self.player.update_pause_timer()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.assertIsNone(self.player._pause_cleanup_task)
+        self.assertIs(self.guild.voice_client, self.player)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def send(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return {}
+
+        self.node.send.side_effect = send
+        resume = asyncio.create_task(self.player.set_pause(False))
+        await started.wait()
+        self.player.settings["24/7"] = False
+        self.player.update_pause_timer()
+        timer = self.player._pause_cleanup_task
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertTrue(self.player._advance_lock.locked())
+        release.set()
+        await resume
+        with self.assertRaises(asyncio.CancelledError):
+            await timer
+        self.assertIs(self.guild.voice_client, self.player)
+        self.assertIsNone(self.player.paused_since)
+
+    async def test_overdue_pause_is_armed_after_restore(self):
+        self.player._restoring_snapshot = True
+        self.player._current = SimpleNamespace(length=300000)
+        self.player._paused = True
+        self.player.update_pause_timer(since=1000)
+        self.assertIsNone(self.player._pause_cleanup_task)
+        self.player._restoring_snapshot = False
+        with patch.object(MongoDBHandler, "queue_player_shutdown"):
+            self.player.update_pause_timer()
+            await asyncio.wait_for(self.player._pause_cleanup_task, timeout=1)
+        self.assertIsNone(self.guild.voice_client)
+
+    async def test_track_end_and_stop_cancel_pending_timer(self):
+        track = SimpleNamespace(track_id="one", length=300000, title="One", uri="one", end_time=None)
+        self.node.yt_ratelimit = None
+        self.player._bot.dispatch = Mock()
+        await self.player.play(track, paused=True)
+        timer = self.player._pause_cleanup_task
+        await self.player._dispatch_event({"type": "TrackEndEvent", "reason": "finished",
+                                           "track": {"encoded": "one"}})
+        with self.assertRaises(asyncio.CancelledError):
+            await timer
+        self.assertIsNone(self.player.paused_since)
+        await self.player.play(track, paused=True)
+        timer = self.player._pause_cleanup_task
+        await self.player.stop(unpause=True)
+        with self.assertRaises(asyncio.CancelledError):
+            await timer
+        self.assertIsNone(self.player._pause_cleanup_task)
+
+    async def test_paused_replay_preserves_clock_and_playing_replacement_clears_it(self):
+        track = SimpleNamespace(length=300000, track_id="one", title="One", uri="one", end_time=None)
+        self.node.yt_ratelimit = None
+        with patch("voicelink.player.time.time", return_value=1000):
+            await self.player.play(track, paused=True)
+        with patch("voicelink.player.time.time", return_value=4200):
+            await self.player.play(track, start=1200, paused=True)
+            self.assertEqual(self.player.paused_since, 1000)
+            timer = self.player._pause_cleanup_task
+            self.node.send.return_value = {"track": {"encoded": "one", "userData": {"yamusic_attempt": self.player._play_attempt}}}
+            await self.player.play(track, ignore_if_playing=True)
+            self.assertTrue(self.player.is_paused)
+            self.assertEqual(self.player.paused_since, 1000)
+            self.node.send.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                await self.player.play(track)
+            self.assertTrue(self.player._paused)
+            self.assertEqual(self.player.paused_since, 1000)
+            self.assertIs(self.player._pause_cleanup_task, timer)
+            self.node.send.side_effect = None
+            await self.player.play(track)
+        self.assertFalse(self.player.is_paused)
+        self.assertIsNone(self.player.paused_since)
+        self.assertIsNone(self.player._pause_cleanup_task)
+        with self.assertRaises(asyncio.CancelledError):
+            await timer
 
     async def test_disconnect_waits_for_pending_update_and_survives_caller_cancellation(self):
         started = asyncio.Event()

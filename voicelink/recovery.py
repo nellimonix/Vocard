@@ -139,6 +139,7 @@ class PlayerRecovery:
                 await channel.connect(cls=player)
                 await self.restore_player(player, data, claim["version"])
                 player._restoring_snapshot = False
+                player.update_pause_timer()
                 player.save_snapshot()
                 last_saved = claim.get("updated_at")
                 if last_saved:
@@ -225,6 +226,8 @@ class PlayerRecovery:
                 await player.do_next()
         elif not current and not player.queue.is_empty and not player.playback_stopped:
             await player.do_next()
+        if current and player.current is current and player._paused:
+            player.paused_since = data.get("paused_since") or time.time()
         if deadline := data.get("inactive_at"):
             player._schedule_inactive_cleanup_timer(max(0, deadline - time.time()))
         elif not player.current and player.queue.is_empty:

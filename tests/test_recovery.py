@@ -36,12 +36,13 @@ class RestorePlayerTests(unittest.IsolatedAsyncioTestCase):
             {},
         ]
         data = {"node": "A", "play_attempt": "playing", "controller_id": 10,
-                "controller_channel_id": 12, "is_paused": True}
+                "controller_channel_id": 12, "is_paused": True, "paused_since": 2000.0}
         with patch("voicelink.recovery.restore_queue", return_value=track):
             await PlayerRecovery.restore_player(None, player, data, 1)
         player.play.assert_not_awaited()
         player.send.assert_any_await(RequestMethod.GET)
         self.assertEqual(player._last_position, 9000)
+        self.assertEqual(player.paused_since, 2000.0)
         self.assertTrue(player._paused)
         self.assertIs(player.controller, controller)
         channel.get_partial_message.assert_called_once_with(10)
@@ -55,7 +56,9 @@ class RestorePlayerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             player.play.assert_not_awaited()
             player._audio_ready.set()
-            await recovering
+            with patch("voicelink.recovery.time.time", return_value=8000):
+                await recovering
+        self.assertEqual(player.paused_since, 8000)
         player.play.assert_awaited_once_with(track, start=29700, paused=False)
         self.assertEqual(player.send.await_args_list, [
             call(RequestMethod.PATCH, data={"volume": 0, "paused": False, "filters": {"timescale": {"speed": 1.1}}}),
