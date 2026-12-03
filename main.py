@@ -477,7 +477,10 @@ async def run():
     if os.name != "nt":
         loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(bot.close()))
     async with bot:
-        await bot.start(bot_config.token)
+        try:
+            await bot.start(bot_config.token)
+        finally:
+            await bot.close()
 
 
 if __name__ == "__main__":

@@ -235,6 +235,39 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
 
 
 class IntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_run_waits_for_shard_lease_release_after_discord_closes(self):
+        bot = main.Vocard(command_prefix=main.get_prefix, intents=main.intents)
+        releasing_lease = asyncio.Event()
+        allow_release = asyncio.Event()
+
+        async def release():
+            releasing_lease.set()
+            await allow_release.wait()
+
+        async def close_gateway(client):
+            client._closing_task = asyncio.create_task(asyncio.sleep(0))
+            await client._closing_task
+
+        async def start(token):
+            asyncio.create_task(bot.close())
+            await releasing_lease.wait()
+
+        bot.gateway_coordinator = SimpleNamespace(stop=release)
+        with (
+            patch.object(main, "bot", bot),
+            patch.object(commands.AutoShardedBot, "close", new=close_gateway),
+            patch.object(bot, "start", new=start),
+        ):
+            running = asyncio.create_task(main.run())
+            try:
+                await asyncio.wait_for(releasing_lease.wait(), 1)
+                done, _ = await asyncio.wait({running}, timeout=.01)
+                self.assertFalse(done)
+            finally:
+                allow_release.set()
+                await asyncio.wait_for(running, 1)
+                await bot.close()
+
     async def test_all_cogs_and_localized_commands_register(self):
         bot = main.Vocard(command_prefix=main.get_prefix, intents=main.intents, tree_cls=main.CommandCheck, help_command=None)
         await bot._async_setup_hook()
