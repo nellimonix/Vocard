@@ -192,15 +192,34 @@ class PlayerRecovery:
                 player._last_update = time.time() * 1000
                 adopted = True
                 metrics.restore_events.labels("lavalink_resumed").inc()
+        start = resume_position(current, data.get("position")) if current and not adopted else 0
+        if paused and start:
+            end = min(current.length, current.end_time or current.length)
+            start = min(start, max(0, int(end) - 300))
+        prime_paused_track = paused and start > 0
         await player.send(RequestMethod.PATCH, data={
-            "volume": volume, "paused": paused if current else False,
+            "volume": 0 if prime_paused_track else volume,
+            "paused": bool(current and paused and not prime_paused_track),
             "filters": player.filters.get_all_payloads(),
         })
         player._paused = paused if adopted else False
         if current and not adopted:
-            await player.play(current, start=resume_position(current, data.get("position")), paused=paused)
+            await player.play(current, start=start, paused=paused and not prime_paused_track)
             async with asyncio.timeout(12):
                 await player._track_ready.wait()
+                if prime_paused_track:
+                    while player.current is current:
+                        playing = await player.send(RequestMethod.GET)
+                        position = (playing.get("state") or {}).get("position", 0)
+                        if player.current is current and position > start:
+                            await player.send(RequestMethod.PATCH, data={"paused": True, "volume": volume})
+                            player._paused = True
+                            player._last_position = max(position, player._last_position)
+                            player._last_update = time.time() * 1000
+                            break
+                        await asyncio.sleep(.1)
+                    if player.current is None:
+                        await player.send(RequestMethod.PATCH, data={"volume": volume})
             if player.current is None:
                 metrics.restore_events.labels("stale_track").inc()
                 await player.do_next()
