@@ -33,7 +33,7 @@ from function import (
     cooldown_check
 )
 
-from voicelink import MongoDBHandler, LangHandler, announcements
+from voicelink import MongoDBHandler, LangHandler, announcements, news
 from voicelink.views import DebugView, HelpView, EmbedBuilderView
 from voicelink.placeholders import PlayerPlaceholder
 from voicelink.utils import format_ms, format_bytes, dispatch_message, send_localized_message
@@ -65,7 +65,11 @@ class Settings(commands.Cog, name="settings"):
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: discord.Interaction) -> None:
-        await announcements.handle_announcement_settings(interaction)
+        await news.handle_interaction(interaction)
+
+    @commands.Cog.listener()
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        await news.offer_on_join(guild, self.bot)
 
     @commands.hybrid_group(
         name="settings",
@@ -185,6 +189,8 @@ class Settings(commands.Cog, name="settings"):
         )
         view = discord.ui.View()
         view.add_item(announcements.settings_button())
+        if not settings.get(news.WEBHOOK):
+            view.add_item(news.start_button())
         await dispatch_message(ctx, embed, view=view)
 
     @settings.command(name='volume', aliases=get_aliases('volume'), description=app_commands.locale_str('Set the player volume.', key='settings.volume'))
