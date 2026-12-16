@@ -103,6 +103,22 @@ class NewsTests(unittest.IsolatedAsyncioTestCase):
         self.source.follow.assert_awaited_once()
         self.write.assert_awaited_once()
 
+    async def test_join_removes_system_follow_notice(self):
+        self.client.user = SimpleNamespace(id=100)
+        notice = SimpleNamespace(
+            type=discord.MessageType.channel_follow_add,
+            author=SimpleNamespace(id=100), delete=AsyncMock(),
+        )
+
+        async def history(limit=20):
+            yield notice
+
+        self.chats[71].history = Mock(return_value=history())
+        self.db.update_one.return_value = SimpleNamespace(modified_count=1)
+        await news.offer_on_join(self.guild, self.client)
+        notice.delete.assert_awaited_once()
+        self.chats[71].send.assert_awaited_once()
+
     async def test_startup_replay_and_source_guild_are_skipped(self):
         self.guild.me.joined_at -= timedelta(days=1)
         await news.offer_on_join(self.guild, self.client)

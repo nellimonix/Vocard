@@ -119,6 +119,24 @@ class DiscordAPI:
         return await self.request("DELETE", f"/webhooks/{webhook_id}", retries=3)
 
 
+async def remove_follow_notice(api, channel_id, bot_id, source_name):
+    status, body = await api.request("GET", f"/channels/{channel_id}/messages?limit=10")
+    if status != 200 or not isinstance(body, list):
+        return False
+    removed = False
+    for message in body:
+        author = message.get("author") or {}
+        content = message.get("content") or ""
+        if (message.get("type") == 12 and author.get("id") == str(bot_id)
+                and (not source_name or source_name in content)):
+            delete_status, _ = await api.request(
+                "DELETE", f"/channels/{channel_id}/messages/{message.get('id')}",
+            )
+            if delete_status in (200, 204):
+                removed = True
+    return removed
+
+
 async def save_subscription(settings, guild_id, channel_id, webhook_id):
     try:
         result = await settings.update_one(
@@ -171,6 +189,7 @@ async def run(args):
                 raise RuntimeError(f"Cannot read source channel: HTTP {status} {body}")
             if int(body.get("id", 0)) != SOURCE_CHANNEL or int(body.get("guild_id", 0)) != SOURCE_GUILD or body.get("type") != 5:
                 raise RuntimeError("Source channel is not the YaMusic announcement channel")
+            source_channel_name = body.get("name") or ""
 
             cursor = collection.find(query, {"_id": 1, CHANNEL_SETTING: 1}).sort("_id", 1)
             if args.limit:
@@ -259,6 +278,8 @@ async def run(args):
                         "status": "db", "webhook_id": webhook_id, "delete_status": delete_status,
                     })
                     return
+                if await remove_follow_notice(api, channel_id, args.bot_id, source_channel_name):
+                    counters["notices_removed"] += 1
                 counters["ok"] += 1
 
             async def worker():

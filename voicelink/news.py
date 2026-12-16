@@ -98,6 +98,29 @@ async def followers_in(guild, channel):
     return [item for item in hooks if matches(item, guild)]
 
 
+async def remove_follow_notice(client, channel, *, attempts=3):
+    me = getattr(client, "user", None)
+    if me is None or channel is None:
+        return
+    for attempt in range(max(1, attempts)):
+        removed = False
+        try:
+            async for message in channel.history(limit=20):
+                if (message.type == discord.MessageType.channel_follow_add
+                        and message.author and message.author.id == me.id):
+                    removed = True
+                    try:
+                        await message.delete()
+                    except discord.HTTPException:
+                        log.debug("Could not remove follow notice in channel %s", channel.id)
+        except discord.HTTPException:
+            log.debug("Could not inspect follow notices in channel %s", channel.id)
+            return
+        if removed or attempt + 1 >= attempts:
+            return
+        await asyncio.sleep(0.5)
+
+
 async def subscribe_new(client, guild, channel, *, source="admin"):
     if not eligible(guild, channel):
         raise StaleSubscription
@@ -124,6 +147,7 @@ async def subscribe_new(client, guild, channel, *, source="admin"):
             except (discord.HTTPException, ConnectionError, TimeoutError):
                 log.exception("Could not roll back news follow for guild %s", guild.id)
         raise
+    await remove_follow_notice(client, channel)
     return hook
 
 
@@ -193,7 +217,9 @@ async def move_follow(client, guild, hook, previous, channel):
     try:
         await hook.delete()
         deleted_old = True
+        await remove_follow_notice(client, previous)
         created = await source.follow(destination=channel)
+        await remove_follow_notice(client, channel)
         saved = await MongoDBHandler.update_settings(guild.id, {"$set": {
             ann.CHANNEL_SETTING: channel.id, ann.SOURCE_SETTING: "admin", WEBHOOK: created.id,
         }})
@@ -209,6 +235,7 @@ async def move_follow(client, guild, hook, previous, channel):
         if deleted_old:
             try:
                 restored = await source.follow(destination=previous)
+                await remove_follow_notice(client, previous)
             except Exception:
                 log.exception("Could not restore news follow for guild %s", guild.id)
                 try:
