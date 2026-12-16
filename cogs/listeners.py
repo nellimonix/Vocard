@@ -191,12 +191,6 @@ class Listeners(commands.Cog):
         is_joined = after.channel == channel
         listeners = [member for member in channel.members if not member.bot and member.voice and not member.voice.self_deaf]
 
-        if is_joined and player.settings.get("24/7", False):
-            if player.is_paused and len(listeners) == 1:
-                await player.set_pause(False, member)
-                if player._closing or player.channel != channel or member.guild.voice_client is not player:
-                    return
-
         if not is_joined and not player.is_paused and not listeners:
             player._schedule_inactive_cleanup_timer()
 

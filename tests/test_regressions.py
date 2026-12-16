@@ -78,6 +78,23 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
         await Listeners.on_voice_state_update(None, member, SimpleNamespace(channel=object()), SimpleNamespace(channel=None))
         player._schedule_inactive_cleanup_timer.assert_not_called()
 
+    async def test_voice_join_keeps_a_247_player_paused(self):
+        from cogs.listeners import Listeners
+
+        for deafened in [(False,), (False, True), (True, False)]:
+            with self.subTest(deafened=deafened):
+                player = SimpleNamespace(settings={"24/7": True}, _closing=False, is_paused=True,
+                                         is_ipc_connected=False, set_pause=AsyncMock(), save_snapshot=Mock())
+                guild = SimpleNamespace(voice_client=player)
+                members = [SimpleNamespace(bot=False, guild=guild, voice=SimpleNamespace(self_deaf=self_deaf))
+                           for self_deaf in deafened]
+                player.channel = SimpleNamespace(members=members)
+                player.dj = members[0]
+                await Listeners.on_voice_state_update(
+                    None, members[-1], SimpleNamespace(channel=None), SimpleNamespace(channel=player.channel)
+                )
+                player.set_pause.assert_not_awaited()
+
     async def test_text_search_uses_yandex_and_direct_vk_links_are_preserved(self):
         node = SimpleNamespace(send=AsyncMock(return_value={"loadType": "empty"}))
         queries = (
