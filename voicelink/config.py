@@ -78,6 +78,7 @@ class Config:
         self.token: str = settings.get("token") or os.getenv("TOKEN")
         self.client_id: int = int(settings.get("client_id", 0)) or int(os.getenv("CLIENT_ID", "0"))
         self.genius_token: str = settings.get("genius_token") or os.getenv("GENIUS_TOKEN")
+        self.bot_list_stats = settings.get("bot_list_stats") or {}
         self.mongodb_url: str = settings.get("mongodb_url") or os.getenv("MONGODB_URL")
         self.mongodb_name: str = settings.get("mongodb_name") or os.getenv("MONGODB_NAME")
 

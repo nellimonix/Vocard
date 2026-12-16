@@ -29,6 +29,7 @@ import function as func
 from aiohttp import ClientConnectionError
 
 from voicelink.config import Config
+from voicelink.bot_lists import BotListStats
 from discord.ext import commands, tasks
 
 class Task(commands.Cog):
@@ -39,10 +40,22 @@ class Task(commands.Cog):
         self.placeholder = voicelink.BotPlaceholder(bot)
         self.activity_update.start()
         self.cache_cleaner.start()
+        self.bot_lists = BotListStats(Config().bot_list_stats, discord_token=Config().token)
+        if self.bot_lists.tokens:
+            self.publish_stats.start()
 
     def cog_unload(self):
         self.activity_update.cancel()
         self.cache_cleaner.cancel()
+        self.publish_stats.cancel()
+
+    @tasks.loop(minutes=5)
+    async def publish_stats(self):
+        await self.bot.wait_until_ready()
+        try:
+            await self.bot_lists.update(self.bot, voicelink.MongoDBHandler._db)
+        except Exception as error:
+            func.logger.warning("Bot list update failed: %s", type(error).__name__)
 
     @tasks.loop(seconds=Config().timer_settings.get("bot_activity_update", 600))
     async def activity_update(self):
