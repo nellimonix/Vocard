@@ -21,6 +21,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 
+import importlib
+import sys
+
 import discord
 import voicelink
 import psutil
@@ -33,7 +36,10 @@ from function import (
     cooldown_check
 )
 
+_news_preloaded = "voicelink.news" in sys.modules
 from voicelink import MongoDBHandler, LangHandler, announcements, news
+if _news_preloaded:
+    news = importlib.reload(news)
 from voicelink.views import DebugView, HelpView, EmbedBuilderView
 from voicelink.placeholders import PlayerPlaceholder
 from voicelink.utils import format_ms, format_bytes, dispatch_message, send_localized_message
