@@ -176,12 +176,12 @@ class BackupTests(unittest.TestCase):
             (Path(directory) / 'status.json').write_text(json.dumps({'last_success': 2000, 'status': 'ok'}))
             self.assertEqual(snapshot.health(), 1)
 
-    def test_health_boundary_is_two_hours(self):
+    def test_health_boundary_is_thirteen_hours(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(snapshot, 'STATE', Path(directory)):
             (Path(directory) / 'status.json').write_text(json.dumps({'last_success': 1000, 'status': 'ok'}))
-            with patch.object(snapshot.time, 'time', return_value=8200):
+            with patch.object(snapshot.time, 'time', return_value=1000 + 13 * 3600):
                 self.assertEqual(snapshot.health(), 0)
-            with patch.object(snapshot.time, 'time', return_value=8201):
+            with patch.object(snapshot.time, 'time', return_value=1001 + 13 * 3600):
                 self.assertEqual(snapshot.health(), 1)
 
 

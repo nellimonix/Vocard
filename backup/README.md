@@ -2,7 +2,7 @@
 
 The independent `backup` container creates encrypted archives in the Storage Box subaccount root. Example: `2026-11-22/12-00.7z`. The MongoDB dump is compressed with Zstandard; native 7-Zip packages it with the project files and encrypts contents and headers with standard AES-256. The archives open directly in 7-Zip with the archive password. Hyphens in time names keep the files accessible through Windows SMB. A temporary `.partial` file is read back and checked with SHA-256 before atomic publication. No project or VPS prefix is added.
 
-`backup.timer` runs at every full hour in `Europe/Moscow`, with a catch-up run after downtime. After a verified upload, the service deletes recognized timestamped archives older than 30 days and removes empty date directories. Other files, symlinks and directories are preserved. There are no daily, weekly or monthly tiers.
+`backup.timer` runs daily at 00:15 and 12:15 Moscow time, with a catch-up run after downtime. After a verified upload, the service deletes recognized timestamped archives older than 30 days and removes empty date directories. Other files, symlinks and directories are preserved. There are no daily, weekly or monthly tiers.
 
 ## Contents
 
@@ -49,7 +49,7 @@ sh backup/healthcheck.sh
 cat /var/lib/yamusicbot-backup/status.json
 ```
 
-`status.json` records last successful completion, archive path, SHA-256, encrypted size, duration and available remote bytes when the server exposes filesystem statistics. Transfer failures are retried three times. A failed run fails `backup.service`. `backup-health.timer` checks every 15 minutes and fails its service if the last successful backup is older than two hours or missing. Monitor these failed units or journal events using the host's existing monitoring. No Telegram or Discord notification is sent.
+`status.json` records last successful completion, archive path, SHA-256, encrypted size, duration and available remote bytes when the server exposes filesystem statistics. Transfer failures are retried three times. A failed run fails `backup.service`. `backup-health.timer` checks every 15 minutes. The check fails if the last successful backup is missing or more than 13 hours old. Monitor these failed units or journal events using the host's existing monitoring. No Telegram or Discord notification is sent.
 
 ```sh
 set -a

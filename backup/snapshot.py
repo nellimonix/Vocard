@@ -169,7 +169,7 @@ def health():
         age = time.time() - data['last_success']
         emit('backup_health', age_seconds=int(age), status=data['status'],
              archive=data.get('archive'), bytes=data.get('bytes'))
-        return 0 if age <= 7200 and data['status'] == 'ok' else 1
+        return 0 if age <= 13 * 3600 and data['status'] == 'ok' else 1
     except (OSError, ValueError, KeyError):
         emit('backup_health', status='missing')
         return 1
