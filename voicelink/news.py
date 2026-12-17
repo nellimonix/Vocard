@@ -17,7 +17,8 @@ SOURCE_CHANNEL = 1180279355847491704
 WEBHOOK = "news_webhook_id"
 OFFER = "news_offer_install"
 PREFIX = "yamusic:news:"
-_action = re.compile(re.escape(PREFIX) + r"(start|change|confirm|select|close):([0-9]{1,19})")
+_action = re.compile(re.escape(PREFIX) + r"(start|change|confirm|select|close|unsubscribe):([0-9]{1,19})")
+_subscribe = re.compile(re.escape(PREFIX) + r"subscribe:([0-9]{1,19})(?::([0-9]{1,19}))?")
 _locks = WeakValueDictionary()
 _service = re.compile(
     r"правил|анонс|новост|объявлен|жалоб|тикет|верифик|приветств|архив|модерац|админ|приват|"
@@ -52,7 +53,7 @@ def suggested_channel(guild, member=None):
             if channel in reserved or not eligible(guild, channel) or _service.search(channel.name):
                 continue
             public = channel.permissions_for(default_role)
-            if public.view_channel and public.send_messages and (member is None or can_manage(member, channel)):
+            if public.view_channel and public.send_messages and (member is None or can_view(member, channel)):
                 return channel
     return None
 
@@ -60,7 +61,7 @@ def suggested_channel(guild, member=None):
 def button(label, action, value=0, *, row=0):
     return discord.ui.Button(
         label=text(label), custom_id=f"{PREFIX}{action}:{value}", row=row,
-        style=discord.ButtonStyle.primary if label == "connect" else discord.ButtonStyle.secondary,
+        style=discord.ButtonStyle.primary if label in ("connect", "subscribe") else discord.ButtonStyle.secondary,
     )
 
 
@@ -68,13 +69,21 @@ def start_button():
     return button("connect", "start")
 
 
-def panel(channel, webhook_id=0, *, offer=False):
+def offer_panel(channel, replacing=0, *, error=None):
     view = discord.ui.View()
-    if offer or not webhook_id:
-        view.add_item(button("connect", "confirm", channel.id))
-    view.add_item(button("change", "change", webhook_id))
+    target = f"{channel.id}:{replacing}" if replacing else channel.id
+    view.add_item(button("subscribe", "subscribe", target))
+    view.add_item(button("change", "change", replacing))
     view.add_item(button("close", "close"))
-    return text("offer" if offer or not webhook_id else "connected").format(channel.mention), view
+    return text(error or "offer").format(channel.mention), view
+
+
+def panel(channel, webhook_id):
+    view = discord.ui.View()
+    view.add_item(button("change", "change", webhook_id))
+    view.add_item(button("unsubscribe", "unsubscribe", webhook_id))
+    view.add_item(button("close", "close"))
+    return text("connected").format(channel.mention), view
 
 
 def picker(webhook_id, current=None, error=None):
@@ -121,7 +130,7 @@ async def remove_follow_notice(client, channel, *, attempts=3):
         await asyncio.sleep(0.5)
 
 
-async def subscribe_new(client, guild, channel, *, source="admin"):
+async def subscribe_new(client, guild, channel):
     if not eligible(guild, channel):
         raise StaleSubscription
     followers = await followers_in(guild, channel)
@@ -136,7 +145,7 @@ async def subscribe_new(client, guild, channel, *, source="admin"):
         created = True
     try:
         saved = await MongoDBHandler.update_settings(guild.id, {"$set": {
-            ann.CHANNEL_SETTING: channel.id, ann.SOURCE_SETTING: source, WEBHOOK: hook.id,
+            ann.CHANNEL_SETTING: channel.id, ann.SOURCE_SETTING: "admin", WEBHOOK: hook.id,
         }})
         if not saved:
             raise ConnectionError
@@ -147,7 +156,8 @@ async def subscribe_new(client, guild, channel, *, source="admin"):
             except (discord.HTTPException, ConnectionError, TimeoutError):
                 log.exception("Could not roll back news follow for guild %s", guild.id)
         raise
-    await remove_follow_notice(client, channel)
+    if created:
+        await remove_follow_notice(client, channel)
     return hook
 
 
@@ -170,14 +180,11 @@ async def offer_on_join(guild, client=None):
         )
         if not claim.modified_count:
             return
-        hook = await subscribe_new(client, guild, channel, source="initial")
-        content, view = panel(channel, hook.id, offer=True)
+        content, view = offer_panel(channel)
         await channel.send(
             content, view=view, silent=True, allowed_mentions=discord.AllowedMentions.none(),
             nonce=f"{guild.id:x}-{install // 1000:x}",
         )
-    except StaleSubscription:
-        log.warning("News follow skipped for guild %s because a different follow exists", guild.id)
     except (discord.HTTPException, PyMongoError, ConnectionError, TimeoutError):
         log.exception("News setup failed for guild %s", guild.id)
 
@@ -205,9 +212,8 @@ async def existing_hook(client, guild, hook_id):
     return hook
 
 
-def can_manage(member, channel):
-    permissions = channel.permissions_for(member)
-    return permissions.view_channel and permissions.manage_webhooks
+def can_view(member, channel):
+    return channel.permissions_for(member).view_channel
 
 
 async def move_follow(client, guild, hook, previous, channel):
@@ -254,13 +260,25 @@ async def move_follow(client, guild, hook, previous, channel):
         raise
 
 
-async def subscribe(interaction, channel, hook_id, settings):
+async def subscribe(interaction, channel, replacing, settings):
     guild = interaction.guild
+    hook_id = settings.get(WEBHOOK, 0)
     if not eligible(guild, channel):
         return picker(hook_id, error="unavailable")
-    if not can_manage(interaction.user, channel):
+    if not can_view(interaction.user, channel):
         return text("denied"), None
-    if settings.get(WEBHOOK, 0) != hook_id:
+    if replacing and replacing != hook_id:
+        raise StaleSubscription
+    if not hook_id:
+        try:
+            hook = await subscribe_new(interaction.client, guild, channel)
+        except discord.Forbidden:
+            return offer_panel(channel, error="unavailable")
+        except (discord.HTTPException, discord.ClientException, ConnectionError, TimeoutError, PyMongoError):
+            log.exception("News follow failed for guild %s", guild.id)
+            return offer_panel(channel, error="subscribe_failed")
+        return panel(channel, hook.id)
+    if not replacing and settings.get(ann.CHANNEL_SETTING) != channel.id:
         raise StaleSubscription
     hook = await existing_hook(interaction.client, guild, hook_id)
     if hook.channel_id != settings.get(ann.CHANNEL_SETTING):
@@ -268,7 +286,7 @@ async def subscribe(interaction, channel, hook_id, settings):
     if hook.channel_id == channel.id:
         return panel(channel, hook.id)
     previous = guild.get_channel(hook.channel_id)
-    if not previous or not can_manage(interaction.user, previous):
+    if not previous or not can_view(interaction.user, previous):
         return text("denied"), None
     if any(matches(other, guild) for other in await channel.webhooks()):
         raise StaleSubscription
@@ -276,14 +294,41 @@ async def subscribe(interaction, channel, hook_id, settings):
     return panel(channel, moved.id)
 
 
-async def _route(interaction, action, value, settings):
+async def unsubscribe(interaction, hook_id, settings):
+    guild = interaction.guild
+    if not hook_id or hook_id != settings.get(WEBHOOK):
+        raise StaleSubscription
+    channel = guild.get_channel(settings.get(ann.CHANNEL_SETTING, 0))
+    if not channel or not can_view(interaction.user, channel):
+        return text("denied"), None
+    try:
+        hook = await existing_hook(interaction.client, guild, hook_id)
+        if hook.channel_id != channel.id:
+            raise StaleSubscription
+        await hook.delete()
+    except (discord.HTTPException, discord.ClientException, ConnectionError, TimeoutError):
+        log.exception("News unfollow failed for guild %s", guild.id)
+        view = discord.ui.View()
+        view.add_item(button("unsubscribe", "unsubscribe", hook_id))
+        view.add_item(button("close", "close"))
+        return text("unsubscribe_failed"), view
+    if not await MongoDBHandler.update_settings(guild.id, {"$unset": {WEBHOOK: ""}}):
+        raise ConnectionError
+    return text("disconnected").format(channel.mention), None
+
+
+async def _route(interaction, action, value, settings, replacing=0):
     guild = interaction.guild
     hook_id = settings.get(WEBHOOK, 0)
+    if action == "subscribe":
+        return await subscribe(interaction, guild.get_channel(value), replacing, settings)
+    if action == "unsubscribe":
+        return await unsubscribe(interaction, value, settings)
     if action in ("start", "open"):
         if hook_id:
             hook = await existing_hook(interaction.client, guild, hook_id)
             current = guild.get_channel(hook.channel_id)
-            if not current or not can_manage(interaction.user, current):
+            if not current or not can_view(interaction.user, current):
                 return text("denied"), None
             if current.id != settings.get(ann.CHANNEL_SETTING):
                 if not await MongoDBHandler.update_settings(guild.id, {"$set": {
@@ -292,17 +337,16 @@ async def _route(interaction, action, value, settings):
                     raise ConnectionError
             return panel(current, hook_id)
         current = guild.get_channel(settings.get(ann.CHANNEL_SETTING, 0))
-        if not eligible(guild, current) or not can_manage(interaction.user, current):
+        if not eligible(guild, current) or not can_view(interaction.user, current):
             current = suggested_channel(guild, interaction.user)
         if not current:
             return picker(0)
-        hook = await subscribe_new(interaction.client, guild, current)
-        return panel(current, hook.id)
+        return offer_panel(current)
     if action == "change":
         if value != hook_id:
             raise StaleSubscription
         current = guild.get_channel(settings.get(ann.CHANNEL_SETTING, 0)) if hook_id else None
-        if current and not can_manage(interaction.user, current):
+        if current and not can_view(interaction.user, current):
             return text("denied"), None
         return picker(hook_id, current)
     if value != hook_id:
@@ -314,12 +358,9 @@ async def _route(interaction, action, value, settings):
     channel = guild.get_channel(int(values[0]))
     if not eligible(guild, channel):
         return picker(hook_id, error="unavailable")
-    if not can_manage(interaction.user, channel):
+    if not can_view(interaction.user, channel):
         return text("denied"), None
-    if not hook_id:
-        hook = await subscribe_new(interaction.client, guild, channel)
-        return panel(channel, hook.id)
-    return await subscribe(interaction, channel, hook_id, settings)
+    return offer_panel(channel, hook_id)
 
 
 async def _close_panel(interaction, private):
@@ -339,22 +380,27 @@ async def handle_interaction(interaction: discord.Interaction):
         return
     custom_id = (interaction.data or {}).get("custom_id", "")
     match = _action.fullmatch(custom_id)
+    subscribe_match = _subscribe.fullmatch(custom_id)
     legacy = custom_id in (ann.OPEN, ann.SELECT)
-    if not match and not legacy:
+    if not match and not subscribe_match and not legacy:
         return
     message = interaction.message
     if not message or message.author.id != interaction.application_id:
         return
-    if match:
+    replacing = 0
+    if subscribe_match:
+        action, value = "subscribe", int(subscribe_match[1])
+        replacing = int(subscribe_match[2] or 0)
+    elif match:
         action, value = match[1], int(match[2])
     elif custom_id == ann.OPEN:
         action, value = "open", 0
     else:
         action, value = "select", 0
     private = message.flags.ephemeral
-    if action == "select" and not private:
+    if not private and (action in ("select", "unsubscribe") or replacing):
         return
-    if not private and action == "confirm" and interaction.channel_id != value:
+    if not private and action in ("confirm", "subscribe") and interaction.channel_id != value:
         return
     if not interaction.permissions.manage_guild:
         await interaction.response.send_message(text("denied"), ephemeral=True)
@@ -368,7 +414,7 @@ async def handle_interaction(interaction: discord.Interaction):
     try:
         async with lock:
             settings = await MongoDBHandler.get_settings(guild.id, force_refresh=True)
-            content, view = await _route(interaction, action, value, settings)
+            content, view = await _route(interaction, action, value, settings, replacing)
     except StaleSubscription:
         content, view = text("stale"), None
     except discord.Forbidden:
@@ -377,7 +423,7 @@ async def handle_interaction(interaction: discord.Interaction):
         log.exception("News setup failed for guild %s", guild.id)
         content, view = text("failed"), None
     await interaction.edit_original_response(content=content, view=view, allowed_mentions=discord.AllowedMentions.none())
-    if not private and action == "change" and view is not None:
+    if not private and action in ("change", "subscribe") and view is not None:
         try:
             await message.delete()
         except discord.HTTPException:
