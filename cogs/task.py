@@ -38,9 +38,13 @@ class Task(commands.Cog):
         self.current_act = 0
         self._last_presence = None
         self.placeholder = voicelink.BotPlaceholder(bot)
+        config = Config()
+        stats = getattr(config, "bot_list_stats", None)
+        if stats is None:
+            stats = func.open_json("settings.json").get("bot_list_stats")
+        self.bot_lists = BotListStats(stats, discord_token=config.token)
         self.activity_update.start()
         self.cache_cleaner.start()
-        self.bot_lists = BotListStats(Config().bot_list_stats, discord_token=Config().token)
         if self.bot_lists.tokens:
             self.publish_stats.start()
 

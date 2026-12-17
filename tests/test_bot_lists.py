@@ -47,6 +47,7 @@ class BotListTests(unittest.IsolatedAsyncioTestCase):
             "discordbotlist": {"guilds": 14000, "voice_connections": 2},
             "discords": {"server_count": 14000},
             "discord_bots_gg": {"guildCount": 14000, "shardCount": 14},
+            "topgg": {"server_count": 14000, "shard_count": 14},
             "ondiscord": {"guildCount": 14000},
         }
         self.assertEqual(self.post.call_count, len(expected))
@@ -59,6 +60,33 @@ class BotListTests(unittest.IsolatedAsyncioTestCase):
     def next_attempt(self):
         return self.collection.update_one.await_args.args[1]["$set"]["next"]
 
+    async def test_topgg_accepts_empty_200_with_or_without_content_length(self):
+        stats = BotListStats({"application_id": "42", "topgg": "legacy-key"})
+        self.response.read = AsyncMock(return_value=b"")
+        for length in (0, None):
+            with self.subTest(length=length):
+                self.response.content_length = length
+                self.post.reset_mock()
+                await stats.update(self.bot, self.db)
+                self.post.assert_called_once_with(
+                    "https://top.gg/api/bots/42/stats",
+                    headers={"Authorization": "legacy-key"}, allow_redirects=False,
+                    json={"server_count": 14000, "shard_count": 14},
+                )
+                self.response.json.assert_not_awaited()
+                self.assertEqual(self.next_attempt(), 186400)
+
+    async def test_topgg_respects_existing_schedule_and_retries_rejections(self):
+        stats = BotListStats({"application_id": 42, "topgg": "legacy-key"})
+        self.rows.return_value = [{"_id": "topgg"}]
+        await stats.update(self.bot, self.db)
+        self.post.assert_not_called()
+        self.rows.return_value = []
+        self.response.status = 429
+        self.response.headers = {"Retry-After": "2400"}
+        await stats.update(self.bot, self.db)
+        self.assertEqual(self.next_attempt(), 102400)
+
     async def test_task_starts_only_when_configured_and_stops_on_reload(self):
         bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
         async with bot:
@@ -70,6 +98,19 @@ class BotListTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             self.assertFalse(previous.is_running())
             self.assertFalse(bot.get_cog("Task").publish_stats.is_running())
+
+    async def test_task_reload_reads_stats_with_pre_upgrade_config(self):
+        bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+        async with bot:
+            await bot.load_extension("cogs.task")
+            with patch.object(Config(), "bot_list_stats"), \
+                    patch("function.open_json", return_value={"bot_list_stats": self.settings}) as read:
+                del Config().bot_list_stats
+                await bot.reload_extension("cogs.task")
+                read.assert_called_once_with("settings.json")
+                task = bot.get_cog("Task")
+                self.assertEqual(set(task.bot_lists.tokens), set(ENDPOINTS))
+                self.assertTrue(task.publish_stats.is_running())
 
     async def test_disabled_wrong_bot_not_ready_and_incomplete_counts(self):
         for config in ({}, {"application_id": 42, "sdc": " "}, {"application_id": 43, "sdc": "key"}):

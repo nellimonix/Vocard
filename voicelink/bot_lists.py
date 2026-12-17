@@ -13,6 +13,7 @@ ENDPOINTS = {
     "discordbotlist": "https://discordbotlist.com/api/v1/bots/{}/stats",
     "discords": "https://discords.com/bots/api/bot/{}/setservers",
     "discord_bots_gg": "https://discord.bots.gg/api/v1/bots/{}/stats",
+    "topgg": "https://top.gg/api/bots/{}/stats",
     "ondiscord": "https://bots.ondiscord.xyz/bot-api/bots/{}/guilds",
 }
 
@@ -24,6 +25,8 @@ def payload(site, guilds, shards, voices):
         return {"server_count": guilds}
     if site == "discord_bots_gg":
         return {"guildCount": guilds, "shardCount": shards}
+    if site == "topgg":
+        return {"server_count": guilds, "shard_count": shards}
     if site == "ondiscord":
         return {"guildCount": guilds}
     return {"servers": guilds, "shards": shards}
@@ -119,7 +122,10 @@ class BotListStats:
                                 headers={"Authorization": token}, allow_redirects=False) as response:
             status = response.status
             success = 200 <= status < 300
-            if success and status != 204 and response.content_length != 0:
+            has_body = response.content_length != 0
+            if success and site == "topgg" and response.content_length is None:
+                has_body = bool((await response.read()).strip())
+            if success and status != 204 and has_body:
                 body = await response.json()
                 success = (isinstance(body, dict) and body.get("ok") is not False
                            and body.get("success") is not False and body.get("status") not in (False, "error")
